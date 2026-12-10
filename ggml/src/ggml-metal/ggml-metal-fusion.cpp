@@ -281,10 +281,10 @@ static bool ggml_metal_fusion_check_gdn_cache(
     }
 
     const int64_t expected_ne[GGML_MAX_DIMS] = { D, n_seqs, n_written, 1 };
-    if (dst->type != GGML_TYPE_F32 ||
+    if ((dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16) ||
         !std::equal(expected_ne, expected_ne + GGML_MAX_DIMS, dst->ne) ||
-        dst->nb[0] != ggml_type_size(GGML_TYPE_F32) ||
-        dst->nb[1] != ggml_row_size(GGML_TYPE_F32, D)) {
+        dst->nb[0] != ggml_type_size(dst->type) ||
+        dst->nb[1] != ggml_row_size(dst->type, D)) {
         return false;
     }
 

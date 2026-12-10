@@ -757,7 +757,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rwkv(ggml_metal_
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(ggml_metal_library_t lib, const ggml_tensor * op) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(ggml_metal_library_t lib, const ggml_tensor * op, bool out_f16) {
     char base[256];
     char name[256];
 
@@ -769,24 +769,28 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     const int K = ggml_get_op_params_i32(op, 0);
     // replay of pending tokens, see ggml_gated_delta_net_ext
     const bool replay = op->src[6] != nullptr;
+    const bool s_f16  = op->src[5]->type == GGML_TYPE_F16;
 
     const int nsg = op->src[2]->ne[0]/32;
 
-    GGML_ASSERT(op->src[5]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->src[5]->type == GGML_TYPE_F32 || op->src[5]->type == GGML_TYPE_F16);
     GGML_ASSERT(op->ne[0] == ne20 * ne21);
     GGML_ASSERT(ne20 % 32 == 0);
 
     snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
-    snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d", base, ne20, ne30, K, replay ? 1 : 0);
+    snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d_sf16=%d_of16=%d",
+             base, ne20, ne30, K, replay ? 1 : 0, s_f16 ? 1 : 0, out_f16 ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_int16(cv, ne20,   FC_GATED_DELTA_NET + 0);
-        ggml_metal_cv_set_int16(cv, ne30,   FC_GATED_DELTA_NET + 1);
-        ggml_metal_cv_set_int16(cv, K,      FC_GATED_DELTA_NET + 2);
-        ggml_metal_cv_set_bool (cv, replay, FC_GATED_DELTA_NET + 3);
+        ggml_metal_cv_set_int16(cv, ne20,    FC_GATED_DELTA_NET + 0);
+        ggml_metal_cv_set_int16(cv, ne30,    FC_GATED_DELTA_NET + 1);
+        ggml_metal_cv_set_int16(cv, K,       FC_GATED_DELTA_NET + 2);
+        ggml_metal_cv_set_bool (cv, replay,  FC_GATED_DELTA_NET + 3);
+        ggml_metal_cv_set_bool (cv, s_f16,   FC_GATED_DELTA_NET + 4);
+        ggml_metal_cv_set_bool (cv, out_f16, FC_GATED_DELTA_NET + 5);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

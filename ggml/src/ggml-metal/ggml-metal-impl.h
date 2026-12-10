@@ -1056,9 +1056,10 @@ typedef struct {
     uint64_t nb1;
     uint64_t nb2;
     uint64_t nb3;
-    uint64_t nb_out; // 0 => snapshots are appended after the attn scores (unfused)
-    int32_t  n_pend; // replay: pending tokens per seq in pend_k, pend_v and pend_gb
-    int32_t  keep;   // replay: write the state after the replay, not the final one
+    uint64_t nb_out;   // 0 => snapshots are appended after the attn scores (unfused)
+    int32_t  n_pend;   // replay: pending tokens per seq in pend_k, pend_v and pend_gb
+    int32_t  keep;     // replay: write the state after the replay, not the final one
+    int32_t  in_place; // 1 => fused state output aliases input state buffer (same dtype & offset)
     uint64_t nb61;   // pend_k
     uint64_t nb62;
     uint64_t nb63;

@@ -1,11 +1,63 @@
 #include "common.h"
 
-constant short FC_gated_delta_net_ne20 [[function_constant(FC_GATED_DELTA_NET + 0)]];
-constant short FC_gated_delta_net_ne30 [[function_constant(FC_GATED_DELTA_NET + 1)]];
-constant short FC_gated_delta_net_K    [[function_constant(FC_GATED_DELTA_NET + 2)]];
-constant bool  FC_gated_delta_net_rep  [[function_constant(FC_GATED_DELTA_NET + 3)]];
+constant short FC_gated_delta_net_ne20    [[function_constant(FC_GATED_DELTA_NET + 0)]];
+constant short FC_gated_delta_net_ne30    [[function_constant(FC_GATED_DELTA_NET + 1)]];
+constant short FC_gated_delta_net_K       [[function_constant(FC_GATED_DELTA_NET + 2)]];
+constant bool  FC_gated_delta_net_rep     [[function_constant(FC_GATED_DELTA_NET + 3)]];
+constant bool  FC_gated_delta_net_s_f16   [[function_constant(FC_GATED_DELTA_NET + 4)]];
+constant bool  FC_gated_delta_net_out_f16 [[function_constant(FC_GATED_DELTA_NET + 5)]];
 
 #if 1
+template<short NSG>
+static inline void gdn_load_state_f32(device const float * s_ptr, uint tx, thread float (&ls)[NSG]) {
+    FOR_UNROLL (short j = 0; j < NSG; j++) {
+        ls[j] = s_ptr[tx*NSG + j];
+    }
+}
+
+template<>
+inline void gdn_load_state_f32<4>(device const float * s_ptr, uint tx, thread float (&ls)[4]) {
+    const float4 f = ((device const float4 *) s_ptr)[tx];
+    ls[0] = f.x; ls[1] = f.y; ls[2] = f.z; ls[3] = f.w;
+}
+
+template<short NSG>
+static inline void gdn_load_state_f16(device const half * s_ptr, uint tx, thread float (&ls)[NSG]) {
+    FOR_UNROLL (short j = 0; j < NSG; j++) {
+        ls[j] = (float) s_ptr[tx*NSG + j];
+    }
+}
+
+template<>
+inline void gdn_load_state_f16<4>(device const half * s_ptr, uint tx, thread float (&ls)[4]) {
+    const half4 h = ((device const half4 *) s_ptr)[tx];
+    ls[0] = (float) h.x; ls[1] = (float) h.y; ls[2] = (float) h.z; ls[3] = (float) h.w;
+}
+
+template<short NSG>
+static inline void gdn_store_state_f32(device float * dst_f, uint tx, thread const float (&ls)[NSG]) {
+    FOR_UNROLL (short j = 0; j < NSG; j++) {
+        dst_f[tx*NSG + j] = ls[j];
+    }
+}
+
+template<>
+inline void gdn_store_state_f32<4>(device float * dst_f, uint tx, thread const float (&ls)[4]) {
+    ((device float4 *) dst_f)[tx] = float4(ls[0], ls[1], ls[2], ls[3]);
+}
+
+template<short NSG>
+static inline void gdn_store_state_f16(device half * dst_h, uint tx, thread const float (&ls)[NSG]) {
+    FOR_UNROLL (short j = 0; j < NSG; j++) {
+        dst_h[tx*NSG + j] = half(ls[j]);
+    }
+}
+
+template<>
+inline void gdn_store_state_f16<4>(device half * dst_h, uint tx, thread const float (&ls)[4]) {
+    ((device half4 *) dst_h)[tx] = half4(half(ls[0]), half(ls[1]), half(ls[2]), half(ls[3]));
+}
+
 template<short NSG>
 kernel void kernel_gated_delta_net_impl(
         constant ggml_metal_kargs_gated_delta_net & args,
@@ -43,13 +95,13 @@ kernel void kernel_gated_delta_net_impl(
     // input state layout [S_v, S_v, H, n_seqs] (s0 only): per-seq stride is H*D.
     // state is stored transposed: M[i20][is] = S[is][i20], so row i20 is contiguous
     const uint state_in_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
-    device const float * s_ptr = (device const float *) (s) + state_in_base;
 
     float ls[NSG];
 
-    FOR_UNROLL (short j = 0; j < NSG; j++) {
-        const short is = tx*NSG + j;
-        ls[j] = s_ptr[is];
+    if (FC_gated_delta_net_s_f16) {
+        gdn_load_state_f16<NSG>((device const half *) (s) + state_in_base, tx, ls);
+    } else {
+        gdn_load_state_f32<NSG>((device const float *) (s) + state_in_base, tx, ls);
     }
 
     device float * dst_attn = (device float *) (dst) + (i23*args.ne22*args.ne21 + i21)*S_v + i20;
@@ -76,6 +128,15 @@ kernel void kernel_gated_delta_net_impl(
     const bool fused = args.nb_out > 0;
     const device float * state_out = fused ? (device float *)dst_fuse : (device float *)dst + attn_size;
     const uint slot_stride = fused ? (uint)args.nb_out : state_size_per_snap;
+
+#define STORE_GDN_STATE(slot_off)                                                                       \
+    do {                                                                                                \
+        if (FC_gated_delta_net_out_f16) {                                                               \
+            gdn_store_state_f16<NSG>((device half *) dst_fuse + (slot_off) + state_out_base, tx, ls);   \
+        } else {                                                                                        \
+            gdn_store_state_f32<NSG>((device float *) state_out + (slot_off) + state_out_base, tx, ls); \
+        }                                                                                               \
+    } while (0)
 
     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
     if (FC_gated_delta_net_rep) {
@@ -124,12 +185,8 @@ kernel void kernel_gated_delta_net_impl(
             }
         }
 
-        if (args.keep) {
-            device float * dst_state = (device float *)state_out + state_out_base;
-            FOR_UNROLL (short j = 0; j < NSG; j++) {
-                const short is = tx*NSG + j;
-                dst_state[is] = ls[j];
-            }
+        if (args.keep && (n_r > 0 || !args.in_place)) {
+            STORE_GDN_STATE(0u);
         }
     }
 
@@ -184,24 +241,17 @@ kernel void kernel_gated_delta_net_impl(
         if (K > 1) {
             const int target_slot = (int)args.ne22 - 1 - (int)t;
             if (target_slot >= 0 && target_slot < (int)K) {
-                device float * dst_state = (device float *)state_out + (uint)target_slot * slot_stride + state_out_base;
-                FOR_UNROLL (short j = 0; j < NSG; j++) {
-                    const short is = tx*NSG + j;
-                    dst_state[is] = ls[j];
-                }
+                STORE_GDN_STATE((uint)target_slot * slot_stride);
             }
         }
     }
 
     // replay with keep: the state output is the state after the replay
     if (K == 1 && !(FC_gated_delta_net_rep && args.keep)) {
-        device float * dst_state = (device float *)state_out + state_out_base;
-        FOR_UNROLL (short j = 0; j < NSG; j++) {
-            const short is = tx*NSG + j;
-            dst_state[is] = ls[j];
-        }
+        STORE_GDN_STATE(0u);
     }
 
+#undef STORE_GDN_STATE
 #undef S_v
 #undef G
 #undef K

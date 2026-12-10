@@ -2099,13 +2099,13 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
-
     // when fused with the trailing cache cpy, the snapshots are written straight into the
     // recurrent cache and the cpy is skipped (see GGML_METAL_FUSION_GDN_CACHE)
     ggml_metal_buffer_id bid_out = ggml_metal_get_buffer_id(op);
     uint64_t nb_out = 0;
     int n_fuse = 1;
+    bool out_f16 = false;
+    int32_t in_place = 0;
 
     if (use_fusion) {
         int n = 1;
@@ -2114,17 +2114,21 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_GDN_CACHE) {
             const ggml_tensor * dst_cache = ctx->node(idx + 1)->src[1]; // cache view
 
-            bid_out = ggml_metal_get_buffer_id(dst_cache);
-            nb_out  = dst_cache->nb[2]/sizeof(float);
-            n_fuse = 2;
+            bid_out  = ggml_metal_get_buffer_id(dst_cache);
+            out_f16  = (dst_cache->type == GGML_TYPE_F16);
+            nb_out   = dst_cache->nb[2] / ggml_type_size(dst_cache->type);
+            in_place = (dst_cache->data == op->src[5]->data && dst_cache->type == op->src[5]->type) ? 1 : 0;
+            n_fuse   = 2;
 
             ctx->count_fusions(fusion);
 
             if (debug_fusion > 1) {
-                GGML_LOG_DEBUG("%s: fuse: GATED_DELTA_NET + CPY\n", __func__);
+                GGML_LOG_DEBUG("%s: fuse: GATED_DELTA_NET + CPY (out_f16=%d, in_place=%d)\n", __func__, out_f16 ? 1 : 0, in_place);
             }
         }
     }
+
+    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op, out_f16);
 
     // replay of pending tokens, see ggml_gated_delta_net_ext
     const ggml_tensor * pk  = op->src[6];
@@ -2170,9 +2174,10 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb1  =*/ nb1,
         /*.nb2  =*/ nb2,
         /*.nb3  =*/ nb3,
-        /*.nb_out =*/ nb_out,
-        /*.n_pend =*/ pk  ? ggml_get_op_params_i32(op, 1) : 0,
-        /*.keep   =*/ pk  ? ggml_get_op_params_i32(op, 2) : 0,
+        /*.nb_out   =*/ nb_out,
+        /*.n_pend   =*/ pk  ? ggml_get_op_params_i32(op, 1) : 0,
+        /*.keep     =*/ pk  ? ggml_get_op_params_i32(op, 2) : 0,
+        /*.in_place =*/ in_place,
         /*.nb61   =*/ pk  ? pk->nb[1]  : 0,
         /*.nb62   =*/ pk  ? pk->nb[2]  : 0,
         /*.nb63   =*/ pk  ? pk->nb[3]  : 0,
