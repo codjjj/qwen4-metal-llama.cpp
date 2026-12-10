@@ -123,9 +123,9 @@ int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt) {
     }
     switch (ggml_metal_mul_mv_mma_kind(type, rt)) {
         case GGML_METAL_MMA_KIND_BLK:  return ggml_blck_size(type);
-        case GGML_METAL_MMA_KIND_Q4_K: return 256;
-        case GGML_METAL_MMA_KIND_Q5_K: return 256;
-        case GGML_METAL_MMA_KIND_Q6_K: return 128;
+        case GGML_METAL_MMA_KIND_Q4_K: return 64;
+        case GGML_METAL_MMA_KIND_Q5_K: return 64;
+        case GGML_METAL_MMA_KIND_Q6_K: return 64;
         default:                       return GGML_METAL_MMA_K_CHUNK;
     }
 }
