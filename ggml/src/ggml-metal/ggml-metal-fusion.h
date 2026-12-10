@@ -20,7 +20,7 @@ struct ggml_metal_device_props;
 
 // the maximum number of nodes that can be fused in a single kernel
 // (also the maximum length of a packed fusion group during graph optimization)
-#define GGML_METAL_FUSION_MAX 48
+#define GGML_METAL_FUSION_MAX 24
 
 typedef enum ggml_metal_fusion_mode {
     // structural checks for the graph optimizer, which runs before the graph tensors are allocated (weights
@@ -48,7 +48,11 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SSM_CONV_STATE,   // CONCAT(state, x^T) + CPY(store) + SSM_CONV + SILU
     GGML_METAL_FUSION_SSM_CONV_HIST,    // GET_ROWS(hist, cols) + CONCAT + CPY(store) + CONT(T) + SSM_CONV + SILU
     GGML_METAL_FUSION_GDN_CACHE_REPLAY, // GATED_DELTA_NET + CPY(state) + 4x CPY(k,v,g,b)
-    GGML_METAL_FUSION_GDN_PROLOGUE,     // RMS_NORM/SCALE(q,k) + ADD/SOFTPLUS/MUL(g) + SIGMOID(b) + GDN + CPY(s)
+    GGML_METAL_FUSION_GDN_GATE,         // [UNARY(sigmoid, beta) +] ADD(alpha,dt) + UNARY(softplus) + MUL(a) [+ UNARY(sigmoid, beta)]
+    GGML_METAL_FUSION_HC_POST_GATE_NORM_MUL, // [SCALE +] SIGMOID + SCALE + DSV4_HC_POST + RMS_NORM + MUL
+    GGML_METAL_FUSION_RMS_NORM_GATED,        // RMS_NORM + MUL(w) + UNARY(sigmoid/silu, z) + MUL
+    GGML_METAL_FUSION_SIGMOID_MUL,           // UNARY(sigmoid) + MUL
+    GGML_METAL_FUSION_SIGMOID_MUL_ADD,       // UNARY(sigmoid) + MUL + ADD
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
@@ -58,7 +62,7 @@ typedef struct ggml_metal_fusion ggml_metal_fusion;
 // access the fusion identifier without exposing the full pattern definition
 ggml_metal_fusion_id ggml_metal_fusion_get_id(const struct ggml_metal_fusion * fusion);
 
-// gather multi-branch fusable subgraphs (ssm_conv_state/hist, gdn_prologue) before alloc-dep planning
+// gather multi-branch fusable subgraphs (ssm_conv_state/hist) and pin inputs before alloc-dep planning
 void ggml_metal_fusion_gather(
         void * user_data,
         void (*add_alloc_dep)(void *, struct ggml_tensor *, struct ggml_tensor *),

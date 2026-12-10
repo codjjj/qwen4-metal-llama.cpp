@@ -5,6 +5,8 @@ constant short FC_bin_op [[function_constant(FC_BIN + 0)]];
 constant short FC_bin_f  [[function_constant(FC_BIN + 1)]];
 constant bool  FC_bin_rb [[function_constant(FC_BIN + 2)]];
 constant bool  FC_bin_cb [[function_constant(FC_BIN + 3)]];
+constant bool  FC_sig_mul_has_add     [[function_constant(FC_BIN + 4)]];
+constant bool  FC_sig_mul_gate_scalar [[function_constant(FC_BIN + 5)]];
 
 template <typename T0, typename T1, typename T>
 kernel void kernel_bin_fuse_impl(
@@ -357,3 +359,48 @@ template [[host_name("kernel_repeat_bf16")]] kernel kernel_repeat_t kernel_repea
 #endif
 template [[host_name("kernel_repeat_i32")]] kernel kernel_repeat_t kernel_repeat<int>;
 template [[host_name("kernel_repeat_i16")]] kernel kernel_repeat_t kernel_repeat<short>;
+
+template <typename T>
+kernel void kernel_sigmoid_mul_add_impl(
+        constant ggml_metal_kargs_sigmoid_mul_add & args,
+        device const char * src_x,
+        device const char * src_g,
+        device const char * src_r,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i03 = tgpig.z;
+    const int i02 = tgpig.y;
+    const int i01 = tgpig.x;
+
+    device const T * x_ptr = (device const T *) (src_x + i03*args.nbx3 + i02*args.nbx2 + i01*args.nbx1);
+    device const T * r_ptr = (device const T *) (src_r + i03*args.nbr3 + i02*args.nbr2 + i01*args.nbr1);
+    device       T * d_ptr = (device       T *) (dst   + i03*args.nbd3 + i02*args.nbd2 + i01*args.nbd1);
+
+    if (FC_sig_mul_gate_scalar) {
+        const float gv = *(device const float *) (src_g + i03*args.nbg3 + i02*args.nbg2 + i01*args.nbg1);
+        const float s  = 1.0f / (1.0f + exp(-gv));
+        for (int i0 = tpitg.x; i0 < args.ne0_t; i0 += ntg.x) {
+            T val = x_ptr[i0] * s;
+            if (FC_sig_mul_has_add) {
+                val = r_ptr[i0] + val;
+            }
+            d_ptr[i0] = val;
+        }
+    } else {
+        device const T * g_ptr = (device const T *) (src_g + i03*args.nbg3 + i02*args.nbg2 + i01*args.nbg1);
+        for (int i0 = tpitg.x; i0 < args.ne0_t; i0 += ntg.x) {
+            T val = x_ptr[i0] * (T(1.0f) / (T(1.0f) + exp(-g_ptr[i0])));
+            if (FC_sig_mul_has_add) {
+                val = r_ptr[i0] + val;
+            }
+            d_ptr[i0] = val;
+        }
+    }
+}
+
+typedef decltype(kernel_sigmoid_mul_add_impl<float4>) kernel_sigmoid_mul_add_t;
+
+template [[host_name("kernel_sigmoid_mul_add_f32")]]   kernel kernel_sigmoid_mul_add_t kernel_sigmoid_mul_add_impl<float>;
+template [[host_name("kernel_sigmoid_mul_add_f32_4")]] kernel kernel_sigmoid_mul_add_t kernel_sigmoid_mul_add_impl<float4>;

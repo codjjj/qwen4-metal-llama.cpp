@@ -259,6 +259,22 @@ typedef struct {
 } ggml_metal_kargs_unary;
 
 typedef struct {
+    int32_t  nh;
+    int32_t  nt;
+    int32_t  ns;
+    uint64_t nba1;
+    uint64_t nba2;
+    uint64_t nbg1;
+    uint64_t nbg2;
+    uint64_t nbbi1;
+    uint64_t nbbi2;
+    uint64_t nbbi3;
+    uint64_t nbbo1;
+    uint64_t nbbo2;
+    uint64_t nbbo3;
+} ggml_metal_kargs_gdn_gate;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
@@ -286,6 +302,22 @@ typedef struct {
     uint64_t offs;
     uint64_t o1[8];
 } ggml_metal_kargs_bin;
+
+typedef struct {
+    int32_t  ne0_t;
+    uint64_t nbx1;
+    uint64_t nbx2;
+    uint64_t nbx3;
+    uint64_t nbg1;
+    uint64_t nbg2;
+    uint64_t nbg3;
+    uint64_t nbr1;
+    uint64_t nbr2;
+    uint64_t nbr3;
+    uint64_t nbd1;
+    uint64_t nbd2;
+    uint64_t nbd3;
+} ggml_metal_kargs_sigmoid_mul_add;
 
 typedef struct {
     int64_t ne0;
@@ -1088,11 +1120,6 @@ typedef struct {
     uint64_t nb81;   // pend_gb
     uint64_t nb82;
     uint64_t nb83;
-    int32_t  sb1;      // beta/alpha head stride in floats (prologue)
-    int32_t  sb2;      // beta/alpha token stride in floats (prologue)
-    int32_t  sb3;      // beta/alpha seq stride in floats (prologue)
-    float    pro_eps;  // rms_norm eps (prologue)
-    float    pro_qk_scale; // post-rms_norm scale on q and k (prologue)
     int32_t  n_st;     // replay: number of new tokens stored into pending caches
     uint64_t st2[4];   // replay store token stride in floats (k, v, g, beta)
     uint64_t st3[4];   // replay store seq stride in floats (k, v, g, beta)
@@ -1474,6 +1501,27 @@ typedef struct {
     float    gate_scale_in;
     float    gate_scale_out;
 } ggml_metal_kargs_dsv4_hc_post;
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n_tokens;
+    int32_t  new1;
+    int32_t  new2;
+    uint64_t nb_x1;
+    uint64_t nb_r1;
+    uint64_t nb_r2;
+    uint64_t nb_p0;
+    uint64_t nb_p1;
+    uint64_t nb_w1;
+    uint64_t nb_w2;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    uint64_t nb_n1;
+    uint64_t nb_n2;
+    float    gate_scale_in;
+    float    gate_scale_out;
+    float    eps;
+} ggml_metal_kargs_dsv4_hc_post_norm;
 
 typedef struct {
     int32_t  ne00;

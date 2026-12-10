@@ -1,8 +1,9 @@
 #include "common.h"
 
-constant short FC_unary_op       [[function_constant(FC_UNARY + 0)]];
-constant bool  FC_unary_cnt      [[function_constant(FC_UNARY + 1)]];
-constant bool  FC_unary_prescale [[function_constant(FC_UNARY + 2)]];
+constant short FC_unary_op         [[function_constant(FC_UNARY + 0)]];
+constant bool  FC_unary_cnt        [[function_constant(FC_UNARY + 1)]];
+constant bool  FC_unary_prescale   [[function_constant(FC_UNARY + 2)]];
+constant bool  FC_gdn_gate_has_beta [[function_constant(FC_UNARY + 3)]];
 
 template <typename T, typename U>
 inline constexpr T ggml_metal_unary_cast(U x) {
@@ -469,3 +470,36 @@ typedef decltype(kernel_geglu_quick<float>) kernel_geglu_quick_t;
 
 template [[host_name("kernel_geglu_quick_f32")]] kernel kernel_geglu_quick_t kernel_geglu_quick<float>;
 template [[host_name("kernel_geglu_quick_f16")]] kernel kernel_geglu_quick_t kernel_geglu_quick<half>;
+
+// Fused GDN gate: [SIGMOID(beta) +] MUL(SOFTPLUS(ADD(alpha, dt)), a_log)
+// Eliminates 3 sequential micro-kernel dispatches (and 2 serial barriers) per GDN layer with zero redundancy.
+kernel void kernel_gdn_gate_f32(
+        constant ggml_metal_kargs_gdn_gate & args,
+        device const char * alpha,
+        device const char * dt,
+        device const char * a_log,
+        device const char * beta_in,
+        device       char * gate_out,
+        device       char * beta_out,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int it = (int) tgpig.x;
+    const int is = (int) tgpig.y;
+
+    device const float * a_ptr = (device const float *) (alpha    + is*args.nba2 + it*args.nba1);
+    device const float * d_ptr = (device const float *) (dt);
+    device const float * m_ptr = (device const float *) (a_log);
+    device       float * g_ptr = (device       float *) (gate_out + is*args.nbg2 + it*args.nbg1);
+
+    for (int h = (int) tpitg.x; h < args.nh; h += (int) ntg.x) {
+        const float x  = a_ptr[h] + d_ptr[h];
+        const float sp = select(ggml_metal_log1p(precise::exp(x)), x, x > 20.0f);
+        g_ptr[h] = sp * m_ptr[h];
+
+        if (FC_gdn_gate_has_beta) {
+            const float b = *(device const float *) (beta_in + is*args.nbbi3 + it*args.nbbi2 + h*args.nbbi1);
+            *(device float *) (beta_out + is*args.nbbo3 + it*args.nbbo2 + h*args.nbbo1) = 1.0f / (1.0f + exp(-b));
+        }
+    }
+}

@@ -916,6 +916,88 @@ kernel void kernel_dsv4_hc_post_f32(
     }
 }
 
+// Dual-output fusion: [SCALE ->] SIGMOID -> SCALE -> DSV4_HC_POST (nocomb) -> RMS_NORM -> MUL(w_norm)
+// Writes both res_hc (dst_hc) and normalized stream (dst_norm) in one pass without re-reading dst_hc.
+kernel void kernel_dsv4_hc_post_gated_norm_mul_f32_4(
+        constant ggml_metal_kargs_dsv4_hc_post_norm & args,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device const char * w_norm,
+        device       char * dst_hc,
+        device       char * dst_norm,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int ih = tgpig.x; // stream 0..3
+    const int it = tgpig.y; // token 0..n_tokens-1
+
+    const float p_raw = *(device const float *) (post + ih*args.nb_p0 + it*args.nb_p1);
+    const float pw    = args.gate_scale_out * (1.0f / (1.0f + exp(-(args.gate_scale_in * p_raw))));
+
+    device const float4 * x_ptr = (device const float4 *) (x        + it*args.nb_x1);
+    device const float4 * r_ptr = (device const float4 *) (residual + ih*args.nb_r1 + it*args.nb_r2);
+    device const float4 * w_ptr = (device const float4 *) (w_norm   + (ih % args.new1)*args.nb_w1 + (it % args.new2)*args.nb_w2);
+    device       float4 * h_ptr = (device       float4 *) (dst_hc   + ih*args.nb_d1 + it*args.nb_d2);
+    device       float4 * n_ptr = (device       float4 *) (dst_norm + ih*args.nb_n1 + it*args.nb_n2);
+
+    const int ne0_4 = args.n_embd / 4;
+
+    if (ne0_4 <= (int) ntg.x) {
+        float4 out = float4(0.0f);
+        float sumf = 0.0f;
+        if ((int) tpitg.x < ne0_4) {
+            out = x_ptr[tpitg.x] * pw + r_ptr[tpitg.x];
+            h_ptr[tpitg.x] = out;
+            sumf = dot(out, out);
+        }
+        sumf = simd_sum(sumf);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tiisg == 0) {
+            shmem_f32[sgitg] = sumf;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        sumf = shmem_f32[tiisg];
+        sumf = simd_sum(sumf);
+
+        const float scale = 1.0f / sqrt(sumf / (float) args.n_embd + args.eps);
+        if ((int) tpitg.x < ne0_4) {
+            n_ptr[tpitg.x] = (out * scale) * w_ptr[tpitg.x];
+        }
+    } else {
+        float sumf = 0.0f;
+        for (int i0 = tpitg.x; i0 < ne0_4; i0 += ntg.x) {
+            const float4 out = x_ptr[i0] * pw + r_ptr[i0];
+            h_ptr[i0] = out;
+            sumf += dot(out, out);
+        }
+        sumf = simd_sum(sumf);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tiisg == 0) {
+            shmem_f32[sgitg] = sumf;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        sumf = shmem_f32[tiisg];
+        sumf = simd_sum(sumf);
+
+        const float scale = 1.0f / sqrt(sumf / (float) args.n_embd + args.eps);
+        for (int i0 = tpitg.x; i0 < ne0_4; i0 += ntg.x) {
+            n_ptr[i0] = (h_ptr[i0] * scale) * w_ptr[i0];
+        }
+    }
+}
+
 constant bool FC_top_k_mask_has_score  [[function_constant(FC_TOP_K_MASK + 0)]];
 constant bool FC_top_k_mask_has_blocks [[function_constant(FC_TOP_K_MASK + 1)]];
 constant bool FC_top_k_mask_has_extra  [[function_constant(FC_TOP_K_MASK + 2)]];
