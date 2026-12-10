@@ -21,6 +21,7 @@
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -1912,8 +1913,30 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
 
     // 2-stage output shortlist: coarse Q1_0 scan -> top-K -> exact rescore of K rows -> scatter
-    if (w == model.output && model.output_q1_0 != nullptr && model.output_shortlist_k > 0 &&
-            cur_mm->ne[1] == 1 && get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr) {
+    // Supports target single/batched decode (1..max_t) and DFlash-2 draft reusing target's output_q1_0.
+    const llama_model * shortlist_model = nullptr;
+    bool is_draft_shared_output = false;
+    if (w == model.output && model.output_q1_0 != nullptr && model.output_shortlist_k > 0) {
+        shortlist_model = &model;
+    } else if (cparams.ctx_other != nullptr) {
+        const llama_model * other = llama_get_model(cparams.ctx_other);
+        if (other != nullptr && w == other->output && other->output_q1_0 != nullptr && other->output_shortlist_k > 0) {
+            shortlist_model = other;
+            is_draft_shared_output = true;
+        }
+    }
+    static const int64_t shortlist_max_t = []() -> int64_t {
+        const char * v = std::getenv("LLAMA_OUTPUT_SHORTLIST_MAX_T");
+        return (v != nullptr && v[0] != '\0') ? std::max<int64_t>(1, std::atoll(v)) : 1;
+    }();
+    static const bool shortlist_draft_only = []() -> bool {
+        const char * v = std::getenv("LLAMA_OUTPUT_SHORTLIST_DRAFT_ONLY");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const int64_t n_tok = cur_mm->ne[1];
+    if (shortlist_model != nullptr && (!shortlist_draft_only || is_draft_shared_output) &&
+            n_tok >= 1 && n_tok <= shortlist_max_t && cur_mm->ne[2] == 1 && cur_mm->ne[3] == 1 &&
+            get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr) {
         bool has_lora = false;
         for (const auto & lora : *loras) {
             if (lora.first->get_weight(w) != nullptr) {
@@ -1922,18 +1945,16 @@ ggml_tensor * llm_graph_context::build_lora_mm(
             }
         }
         if (!has_lora) {
-            const int64_t k = model.output_shortlist_k;
+            const int64_t k = shortlist_model->output_shortlist_k;
             const int64_t n_vocab = w->ne[1];
-            ggml_tensor * approx = ggml_mul_mat(ctx0, model.output_q1_0, cur_mm);
+            ggml_tensor * approx = ggml_mul_mat(ctx0, shortlist_model->output_q1_0, cur_mm);
             ggml_tensor * top_idx = ggml_top_k(ctx0, approx, (int) k);
-            ggml_tensor * top_idx_1d = ggml_reshape_1d(ctx0, top_idx, k);
             ggml_tensor * out_3d = ggml_view_3d(ctx0, w, w->ne[0], 1, n_vocab, w->nb[1], w->nb[1], 0);
-            ggml_tensor * sub_logits_3d = ggml_mul_mat_id(ctx0, out_3d, cur_mm, top_idx);
-            ggml_tensor * sub_logits = ggml_reshape_2d(ctx0, sub_logits_3d, k, 1);
-            ggml_tensor * base_2d = ggml_reshape_2d(ctx0, approx, 1, n_vocab);
-            ggml_tensor * sub_2d = ggml_reshape_2d(ctx0, sub_logits, 1, k);
-            ggml_tensor * full_2d = ggml_set_rows(ctx0, base_2d, sub_2d, top_idx_1d);
-            ggml_tensor * res = ggml_reshape_2d(ctx0, full_2d, n_vocab, 1);
+            ggml_tensor * cur_3d = ggml_reshape_3d(ctx0, cur_mm, cur_mm->ne[0], 1, n_tok);
+            ggml_tensor * sub_logits_3d = ggml_mul_mat_id(ctx0, out_3d, cur_3d, top_idx);
+            ggml_tensor * base_3d = ggml_reshape_3d(ctx0, approx, 1, n_vocab, n_tok);
+            ggml_tensor * full_3d = ggml_set_rows(ctx0, base_3d, sub_logits_3d, top_idx);
+            ggml_tensor * res = ggml_reshape_2d(ctx0, full_3d, n_vocab, n_tok);
             prec_policy.apply(res, w);
             return res;
         }
