@@ -518,6 +518,114 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+#include <stdio.h>
+
+typedef struct {
+    char   key[96];
+    double gpu_ms;
+    double wall_ms;
+    int    count;
+} ggml_metal_prof_entry;
+
+static enum ggml_status ggml_metal_graph_compute_profile(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+    ggml_metal_prof_entry entries[256];
+    int n_entries = 0;
+    double sum_gpu_ms = 0.0;
+    double sum_wall_ms = 0.0;
+    int total_dispatches = 0;
+
+    @autoreleasepool {
+        if (ctx->cmd_buf_last) {
+            [ctx->cmd_buf_last waitUntilCompleted];
+            ctx->cmd_buf_last = nil;
+        }
+        int i = 0;
+        while (i < gf->n_nodes) {
+            int step = ggml_metal_fusion_max(gf, i);
+            int i1 = MIN(i + step, gf->n_nodes);
+
+            struct ggml_tensor * node = gf->nodes[i];
+            if (ggml_op_is_empty(node->op)) {
+                i = i1;
+                continue;
+            }
+
+            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+            [cmd_buf retain];
+            [cmd_buf enqueue];
+
+            double t0 = CFAbsoluteTimeGetCurrent();
+            ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i, i1,
+                    ctx->use_concurrency, false, 0);
+            int n_enc = 0;
+            for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+                const int res = ggml_metal_op_encode(ctx_op, idx);
+                if (res == 0) break;
+                n_enc++;
+                idx += res - 1;
+            }
+            ggml_metal_op_free(ctx_op);
+            [cmd_buf commit];
+            [cmd_buf waitUntilCompleted];
+            double wall_ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+            double gpu_ms  = ([cmd_buf GPUEndTime] - [cmd_buf GPUStartTime]) * 1000.0;
+            [cmd_buf release];
+
+            if (n_enc > 0) {
+                total_dispatches += n_enc;
+                sum_gpu_ms += gpu_ms;
+                sum_wall_ms += wall_ms;
+
+                const char * op_name = ggml_op_name(node->op);
+                const char * t0_name = node->src[0] ? ggml_type_name(node->src[0]->type) : "-";
+                char key[96];
+                snprintf(key, sizeof(key), "%s[%s] (f=%d,ne0=%lld,ne1=%lld)",
+                         op_name, t0_name, i1 - i, (long long)node->ne[0], (long long)node->ne[1]);
+                int found = -1;
+                for (int e = 0; e < n_entries; ++e) {
+                    if (strcmp(entries[e].key, key) == 0) { found = e; break; }
+                }
+                if (found < 0 && n_entries < 256) {
+                    found = n_entries++;
+                    strncpy(entries[found].key, key, sizeof(entries[found].key) - 1);
+                    entries[found].key[sizeof(entries[found].key) - 1] = '\0';
+                    entries[found].gpu_ms = 0.0;
+                    entries[found].wall_ms = 0.0;
+                    entries[found].count = 0;
+                }
+                if (found >= 0) {
+                    entries[found].gpu_ms += gpu_ms;
+                    entries[found].wall_ms += wall_ms;
+                    entries[found].count += 1;
+                }
+            }
+            i = i1;
+        }
+    }
+
+    // sort descending by gpu_ms
+    for (int a = 0; a < n_entries; ++a) {
+        for (int b = a + 1; b < n_entries; ++b) {
+            if (entries[b].gpu_ms > entries[a].gpu_ms) {
+                ggml_metal_prof_entry tmp = entries[a];
+                entries[a] = entries[b];
+                entries[b] = tmp;
+            }
+        }
+    }
+
+    fprintf(stderr, "\n=== GGML_METAL_PROFILE (n_nodes=%d, dispatches=%d, sum_gpu=%.2f ms, sum_wall=%.2f ms) ===\n",
+            gf->n_nodes, total_dispatches, sum_gpu_ms, sum_wall_ms);
+    int limit = n_entries < 35 ? n_entries : 35;
+    for (int e = 0; e < limit; ++e) {
+        fprintf(stderr, "  %6.2f ms (%5.1f%%) | cnt=%4d | avg=%6.1f us | %s\n",
+                entries[e].gpu_ms, sum_gpu_ms > 0 ? 100.0 * entries[e].gpu_ms / sum_gpu_ms : 0.0,
+                entries[e].count, entries[e].gpu_ms * 1000.0 / entries[e].count, entries[e].key);
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     ggml_metal_flush_readbacks(ctx);
 
@@ -528,6 +636,15 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
     if (gf->n_nodes == 0) {
         return GGML_STATUS_SUCCESS;
+    }
+
+    static int prof_enabled = -1;
+    if (prof_enabled < 0) {
+        const char * v = getenv("GGML_METAL_PROFILE");
+        prof_enabled = (v != NULL && v[0] != '\0' && v[0] != '0') ? 1 : 0;
+    }
+    if (prof_enabled) {
+        return ggml_metal_graph_compute_profile(ctx, gf);
     }
 
     // number of nodes encoded by the main thread (empirically determined)
