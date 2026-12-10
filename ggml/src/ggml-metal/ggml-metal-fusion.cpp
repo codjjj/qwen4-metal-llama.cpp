@@ -1514,6 +1514,90 @@ static bool ggml_metal_fusion_check_mul_mat_add(
         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
 }
 
+// MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU (swiglu) for IQ2_XS / IQ2_S / IQ3_XXS small batches
+static bool ggml_metal_fusion_check_mul_mat_id_swiglu(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    const ggml_tensor * mm0 = nodes[0];
+    const ggml_tensor * mm1 = nodes[1];
+    const ggml_tensor * glu = nodes[2];
+
+    if (mm0->op != GGML_OP_MUL_MAT_ID || mm1->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+
+    if ((mm0->flags & GGML_TENSOR_FLAG_OUTPUT) || (mm1->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+
+    if (ggml_node_get_use_count(gf, node_idxs[idx + 0]) != 1 ||
+        ggml_node_get_use_count(gf, node_idxs[idx + 1]) != 1) {
+        return false;
+    }
+
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) {
+        return false;
+    }
+
+    if (!((glu->src[0] == mm0 && glu->src[1] == mm1) ||
+          (glu->src[0] == mm1 && glu->src[1] == mm0))) {
+        return false;
+    }
+
+    if (mm0->type != GGML_TYPE_F32 || mm1->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (!ggml_is_contiguous(mm0) || !ggml_is_contiguous(mm1) || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+
+    if (!ggml_are_same_shape(mm0, mm1) || !ggml_are_same_shape(mm0, glu)) {
+        return false;
+    }
+
+    if (mm0->src[1] != mm1->src[1] || mm0->src[2] != mm1->src[2]) {
+        return false;
+    }
+
+    if (mm0->src[1]->type != GGML_TYPE_F32 || mm0->src[2]->type != GGML_TYPE_I32) {
+        return false;
+    }
+
+    const ggml_type t0 = mm0->src[0]->type;
+    if (t0 != mm1->src[0]->type ||
+        (t0 != GGML_TYPE_IQ2_XS && t0 != GGML_TYPE_IQ2_S && t0 != GGML_TYPE_IQ3_XXS)) {
+        return false;
+    }
+
+    if (!ggml_are_same_shape(mm0->src[0], mm1->src[0]) ||
+        mm0->src[0]->nb[1] != mm1->src[0]->nb[1] ||
+        mm0->src[0]->nb[2] != mm1->src[0]->nb[2] ||
+        mm0->src[0]->ne[3] != 1 || mm0->src[1]->ne[3] != 1 ||
+        ggml_is_transposed(mm0->src[0]) || ggml_is_transposed(mm1->src[0]) ||
+        ggml_is_transposed(mm0->src[1])) {
+        return false;
+    }
+
+    if (ggml_get_src_scale(mm0, 0) != nullptr || ggml_get_src_scale(mm1, 0) != nullptr) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (ggml_metal_op_mul_mat_id_use_mm(mm0, true)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -1583,6 +1667,7 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 };
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_mul_mat_id_swiglu = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
 
 static const std::vector<ggml_op> ops_hc_post_gate_4 = {
     GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST
@@ -1665,6 +1750,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
+    { GGML_METAL_FUSION_MUL_MAT_ID_SWIGLU,     ops_mul_mat_id_swiglu,       {},  true,  ggml_metal_fusion_check_mul_mat_id_swiglu     },
     { GGML_METAL_FUSION_HC_POST_GATE,          ops_hc_post_gate_4,          {},  true,  ggml_metal_fusion_check_hc_post_gate          },
     { GGML_METAL_FUSION_HC_POST_GATE,          ops_hc_post_gate_3,          {},  true,  ggml_metal_fusion_check_hc_post_gate          },
     { GGML_METAL_FUSION_HC_POST_GATE_NORM_MUL, ops_hc_post_gate_norm_mul_6, {3}, true,  ggml_metal_fusion_check_hc_post_gate_norm_mul },

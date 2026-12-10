@@ -3559,7 +3559,22 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
     const uint32_t r2 = 1;
     const uint32_t r3 = 1;
 
-    if (ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm)) {
+    const int  n_fuse       = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_ID_SWIGLU);
+    const bool fused_swiglu = (n_fuse == 3);
+
+    const ggml_tensor * op_gate = op;
+    const ggml_tensor * op_up   = nullptr;
+    const ggml_tensor * op_dst  = op;
+
+    if (fused_swiglu) {
+        const ggml_tensor * glu = ctx->node(idx + 2);
+        op_gate = glu->src[0];
+        op_up   = glu->src[1];
+        op_dst  = glu;
+        bid_dst = ggml_metal_get_buffer_id(op_dst);
+    }
+
+    if (!fused_swiglu && ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm)) {
         // some Metal matrix data types require aligned pointers
         // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf (Table 2.5)
         //switch (op->src[0]->type) {
@@ -3667,6 +3682,49 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
         }
+    } else if (fused_swiglu) {
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_swiglu(lib, op);
+
+        const int nr0 = pipeline.nr0;
+        const int nsg = pipeline.nsg;
+        const size_t smem = pipeline.smem;
+        GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+
+        ggml_metal_kargs_mul_mv_id args = {
+            /*.nei0 =*/ ne20,
+            /*.nei1 =*/ ne21,
+            /*.nbi1 =*/ nb21,
+            /*.ne00 =*/ ne00,
+            /*.ne01 =*/ ne01,
+            /*.ne02 =*/ ne02,
+            /*.nb00 =*/ nb00,
+            /*.nb01 =*/ nb01,
+            /*.nb02 =*/ nb02,
+            /*.ne10 =*/ ne10,
+            /*.ne11 =*/ ne11,
+            /*.ne12 =*/ ne12,
+            /*.ne13 =*/ ne13,
+            /*.nb10 =*/ nb10,
+            /*.nb11 =*/ nb11,
+            /*.nb12 =*/ nb12,
+            /*.ne0  =*/ (int32_t) op_dst->ne[0],
+            /*.ne1  =*/ (int32_t) op_dst->ne[1],
+            /*.nb1  =*/ op_dst->nb[1],
+            /*.nr0  =*/ nr0,
+        };
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op_gate->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op_up->src[0]),   2);
+        ggml_metal_encoder_set_buffer  (enc, bid_src1, 3);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst,  4);
+        ggml_metal_encoder_set_buffer  (enc, bid_src2, 5);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0*nsg - 1)/(nr0*nsg), 1, ne20*ne21, 32, nsg, 1);
+
+        return 3;
     } else {
         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
 

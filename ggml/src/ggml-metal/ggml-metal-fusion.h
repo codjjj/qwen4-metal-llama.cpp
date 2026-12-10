@@ -43,6 +43,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+    GGML_METAL_FUSION_MUL_MAT_ID_SWIGLU, // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU (swiglu)
     GGML_METAL_FUSION_HC_POST_GATE, // [SCALE +] UNARY(sigmoid) + SCALE + DSV4_HC_POST
     GGML_METAL_FUSION_SCALE_UNARY,  // SCALE + UNARY
     GGML_METAL_FUSION_SSM_CONV_STATE,   // CONCAT(state, x^T) + CPY(store) + SSM_CONV + SILU
