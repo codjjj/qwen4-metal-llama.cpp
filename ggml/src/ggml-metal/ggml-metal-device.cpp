@@ -243,7 +243,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat(ggml_meta
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * op) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * op, const ggml_tensor * src0, bool prescale) {
     char base[256];
     char name[256];
 
@@ -288,21 +288,24 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal
         default: GGML_ABORT("fatal error");
     };
 
-    const char * t0_str = ggml_type_name(op->src[0]->type);
+    const ggml_tensor * s0 = src0 ? src0 : op->src[0];
+
+    const char * t0_str = ggml_type_name(s0->type);
     const char * t_str  = ggml_type_name(op->type);
 
-    const bool is_c4 = op->src[0]->ne[0] % 4 == 0;
-    const bool is_cnt = ggml_is_contiguous(op->src[0]) && ggml_nelements(op) < 32768;
+    const bool is_c4  = s0->ne[0] % 4 == 0;
+    const bool is_cnt = ggml_is_contiguous(s0) && ggml_is_contiguous(op) && ggml_nelements(op) < 32768;
 
     snprintf(base, 256, "kernel_unary_%s_%s%s", t0_str, t_str, is_c4 ? "_4" : "");
-    snprintf(name, 256, "%s_op=%d_cnt=%d", base, op_num, is_cnt);
+    snprintf(name, 256, "%s_op=%d_cnt=%d_ps=%d", base, op_num, is_cnt, prescale ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_int16(cv, op_num, FC_UNARY + 0);
-        ggml_metal_cv_set_bool (cv, is_cnt, FC_UNARY + 1);
+        ggml_metal_cv_set_int16(cv, op_num,   FC_UNARY + 0);
+        ggml_metal_cv_set_bool (cv, is_cnt,   FC_UNARY + 1);
+        ggml_metal_cv_set_bool (cv, prescale, FC_UNARY + 2);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -563,7 +566,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask(
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_metal_library_t lib, const ggml_tensor * op) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_metal_library_t lib, const ggml_tensor * op, bool post_gated) {
     char name[256];
     const char * base = nullptr;
 
@@ -578,7 +581,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
             break;
         case GGML_OP_DSV4_HC_POST:
             base = op->src[3] ? "kernel_dsv4_hc_post_f32" : "kernel_dsv4_hc_post_nocomb_f32";
-            snprintf(name, 256, "%s", base);
+            snprintf(name, 256, "%s_gated=%d", base, post_gated ? 1 : 0);
             break;
         default:
             GGML_ABORT("fatal error");
@@ -591,6 +594,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
         if (op->op == GGML_OP_DSV4_HC_PRE) {
             cv = ggml_metal_cv_init();
             ggml_metal_cv_set_int32(cv, (int32_t) op->src[0]->ne[1], FC_DSV4_HC + 0);
+        } else if (op->op == GGML_OP_DSV4_HC_POST) {
+            cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_bool(cv, post_gated, FC_DSV4_HC + 1);
         }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);

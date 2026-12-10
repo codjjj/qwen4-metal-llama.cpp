@@ -1,7 +1,8 @@
 #include "common.h"
 
-constant short FC_unary_op [[function_constant(FC_UNARY + 0)]];
-constant bool  FC_unary_cnt[[function_constant(FC_UNARY + 1)]];
+constant short FC_unary_op       [[function_constant(FC_UNARY + 0)]];
+constant bool  FC_unary_cnt      [[function_constant(FC_UNARY + 1)]];
+constant bool  FC_unary_prescale [[function_constant(FC_UNARY + 2)]];
 
 template <typename T, typename U>
 inline constexpr T ggml_metal_unary_cast(U x) {
@@ -102,7 +103,10 @@ kernel void kernel_unary_impl(
             }
         }
 
-        const TC x = (TC) src0_ptr[i0];
+        TC x = (TC) src0_ptr[i0];
+        if (FC_unary_prescale) {
+            x = TC(args.scale) * x + TC(args.bias);
+        }
 
         if (FC_OP == OP_UNARY_NUM_SCALE) {
             dst_ptr[i0] = ggml_metal_unary_cast<T>(args.scale * x + args.bias);
