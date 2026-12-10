@@ -62,7 +62,16 @@ enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt)
     if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q8_0 && rt == 1) || type == GGML_TYPE_F8_E4M3) {
         return GGML_METAL_MMA_KIND_BLK;
     }
-    return type == GGML_TYPE_Q5_K ? GGML_METAL_MMA_KIND_Q5_K : GGML_METAL_MMA_KIND_GEN;
+    if (type == GGML_TYPE_Q4_K) {
+        return GGML_METAL_MMA_KIND_Q4_K;
+    }
+    if (type == GGML_TYPE_Q5_K) {
+        return GGML_METAL_MMA_KIND_Q5_K;
+    }
+    if (type == GGML_TYPE_Q6_K) {
+        return GGML_METAL_MMA_KIND_Q6_K;
+    }
+    return GGML_METAL_MMA_KIND_GEN;
 }
 
 int ggml_metal_mul_mv_mma_rt(const struct ggml_tensor * op) {
@@ -112,7 +121,13 @@ int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt) {
     if (type == GGML_TYPE_F8_E4M3) {
         return 32;
     }
-    return ggml_metal_mul_mv_mma_kind(type, rt) == GGML_METAL_MMA_KIND_BLK ? ggml_blck_size(type) : GGML_METAL_MMA_K_CHUNK;
+    switch (ggml_metal_mul_mv_mma_kind(type, rt)) {
+        case GGML_METAL_MMA_KIND_BLK:  return ggml_blck_size(type);
+        case GGML_METAL_MMA_KIND_Q4_K: return 256;
+        case GGML_METAL_MMA_KIND_Q5_K: return 256;
+        case GGML_METAL_MMA_KIND_Q6_K: return 128;
+        default:                       return GGML_METAL_MMA_K_CHUNK;
+    }
 }
 
 static bool ggml_metal_op_mul_mat_mma_type_supported(const struct ggml_tensor * op) {
@@ -137,7 +152,6 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
             return 4;
         case GGML_TYPE_F16:
         case GGML_TYPE_Q2_0:
-        case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q2_K:
