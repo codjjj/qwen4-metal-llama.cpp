@@ -421,16 +421,38 @@ struct common_params_speculative {
     }
 
     uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
-        });
+        int32_t n_rs = 0;
+        for (const auto t : types) {
+            switch (t) {
+                case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+                    n_rs = std::max(n_rs, draft.n_max);
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+                    n_rs = std::max(n_rs, std::min<int32_t>(ngram_simple.size_m, 32));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+                    n_rs = std::max(n_rs, std::min<int32_t>(ngram_map_k.size_m, 32));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+                    n_rs = std::max(n_rs, std::min<int32_t>(ngram_map_k4v.size_m, 32));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+                    n_rs = std::max(n_rs, std::min<int32_t>(ngram_mod.n_max, 32));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                    n_rs = std::max(n_rs, 8);
+                    break;
+                default:
+                    break;
+            }
+        }
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        return (uint32_t) std::max(0, n_rs);
     }
 };
 

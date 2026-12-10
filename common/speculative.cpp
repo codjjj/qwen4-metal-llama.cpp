@@ -1665,12 +1665,37 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // opt-in adaptive cumulative-prob truncation (LLAMA_DFLASH2_CUM_PMIN, LLAMA_DFLASH2_N_MIN)
+    float   cum_p_min   = 0.0f;
+    int32_t adapt_n_min = 3;
+
+    // opt-in offline lattice tracer (LLAMA_DFLASH2_TRACE=<jsonl_path>)
+    std::string trace_path;
+    struct trace_entry {
+        int32_t pos0  = 0;
+        int32_t n_pos = 0;
+        int32_t top_k = 0;
+        std::vector<int32_t> cands;  // [n_pos * top_k]
+        std::vector<float>   scores; // [n_pos * top_k * top_k]
+    };
+    std::vector<trace_entry> trace_pending;
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+
+        if (const char * v = std::getenv("LLAMA_DFLASH2_CUM_PMIN"); v != nullptr && v[0] != '\0') {
+            cum_p_min = std::strtof(v, nullptr);
+        }
+        if (const char * v = std::getenv("LLAMA_DFLASH2_N_MIN"); v != nullptr && v[0] != '\0') {
+            adapt_n_min = std::max(1, std::atoi(v));
+        }
+        if (const char * v = std::getenv("LLAMA_DFLASH2_TRACE"); v != nullptr && v[0] != '\0') {
+            trace_path = v;
+        }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1685,6 +1710,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            if (seq_id == 0) {
+                trace_pending.clear();
+            }
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -1759,7 +1787,78 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            // Flush any resolved trace entries using ground-truth prompt tokens
+            if (!trace_path.empty() && seq_id == 0 && dp.prompt != nullptr) {
+                const auto & pr = *dp.prompt;
+                if (!trace_pending.empty()) {
+                    std::ofstream ofs(trace_path, std::ios::app);
+                    size_t kept = 0;
+                    for (size_t e = 0; e < trace_pending.size(); ++e) {
+                        const auto & te = trace_pending[e];
+                        if ((size_t) (te.pos0 + te.n_pos) < pr.size()) {
+                            ofs << "{\"pos0\":" << te.pos0 << ",\"n_pos\":" << te.n_pos << ",\"top_k\":" << te.top_k << ",\"cands\":[";
+                            for (int32_t p = 0; p < te.n_pos; ++p) {
+                                if (p > 0) ofs << ",";
+                                ofs << "[";
+                                for (int32_t k = 0; k < te.top_k; ++k) {
+                                    if (k > 0) ofs << ",";
+                                    ofs << te.cands[(size_t) p * te.top_k + k];
+                                }
+                                ofs << "]";
+                            }
+                            ofs << "],\"scores\":[";
+                            for (int32_t p = 0; p < te.n_pos; ++p) {
+                                if (p > 0) ofs << ",";
+                                ofs << "[";
+                                for (int32_t pr_k = 0; pr_k < te.top_k; ++pr_k) {
+                                    if (pr_k > 0) ofs << ",";
+                                    ofs << "[";
+                                    for (int32_t k = 0; k < te.top_k; ++k) {
+                                        if (k > 0) ofs << ",";
+                                        ofs << te.scores[((size_t) p * te.top_k + pr_k) * te.top_k + k];
+                                    }
+                                    ofs << "]";
+                                }
+                                ofs << "]";
+                            }
+                            ofs << "],\"truth\":[";
+                            for (int32_t p = 0; p < te.n_pos; ++p) {
+                                if (p > 0) ofs << ",";
+                                ofs << pr[te.pos0 + 1 + p];
+                            }
+                            ofs << "]}\n";
+                        } else {
+                            if (kept != e) {
+                                trace_pending[kept] = std::move(trace_pending[e]);
+                            }
+                            ++kept;
+                        }
+                    }
+                    trace_pending.resize(kept);
+                }
+                if (n_block_tokens > 1 && pr.size() == (size_t) dp.pos0) {
+                    trace_entry te;
+                    te.pos0  = (int32_t) dp.pos0;
+                    te.n_pos = n_block_tokens - 1;
+                    te.top_k = selector_top_k;
+                    te.cands.resize((size_t) te.n_pos * te.top_k);
+                    te.scores.resize((size_t) te.n_pos * te.top_k * te.top_k);
+                    for (int32_t p = 0; p < te.n_pos; ++p) {
+                        const float * row = lattice + (size_t) (beg + 1 + p) * n_embd_dec;
+                        for (int32_t k = 0; k < te.top_k; ++k) {
+                            te.cands[(size_t) p * te.top_k + k] = (int32_t) row[k];
+                        }
+                        std::memcpy(
+                            te.scores.data() + (size_t) p * te.top_k * te.top_k,
+                            row + te.top_k,
+                            (size_t) te.top_k * te.top_k * sizeof(float));
+                    }
+                    trace_pending.push_back(std::move(te));
+                }
+            }
+
             int32_t predecessor = 0;
+            float   cum_prob    = 1.0f;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                 const int32_t top_k = selector_top_k;
@@ -1767,7 +1866,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || cum_p_min > 0.0f || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1775,7 +1874,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    const float p_top1 = 1.0f / sum;
+                    if (params.p_min > 0.0f && p_top1 < params.p_min) {
+                        break;
+                    }
+                    cum_prob *= p_top1;
+                    if (cum_p_min > 0.0f && i > adapt_n_min && cum_prob < cum_p_min) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -2491,25 +2595,147 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     // shared across all sequences
     common_ngram_simple_config config;
 
+    // opt-in adaptive longest-suffix matcher for chaining before neural drafters (LLAMA_SPEC_NGRAM_ADAPTIVE=1)
+    bool    adaptive_suffix = false;
+    int32_t min_draft_len   = 4;
+    std::vector<int32_t> cooldown;
+    std::vector<int32_t> streak;
+    std::vector<int32_t> last_draft_len;
+
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
             common_ngram_simple_config config)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, params.ngram_simple.size_m)
         , params(params.ngram_simple)
         , config(config)
+        , cooldown(n_seq, 0)
+        , streak(n_seq, 0)
+        , last_draft_len(n_seq, 0)
     {
+        if (const char * v = std::getenv("LLAMA_SPEC_NGRAM_ADAPTIVE"); v != nullptr && v[0] != '\0' && v[0] != '0') {
+            adaptive_suffix = true;
+        }
+        if (const char * v = std::getenv("LLAMA_SPEC_NGRAM_MIN_DRAFT"); v != nullptr && v[0] != '\0') {
+            min_draft_len = std::max(1, std::atoi(v));
+        }
+
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
-        SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
-                this->params.size_n, this->params.size_m, this->params.min_hits);
+        SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d, adaptive=%d, min_draft=%d\n",
+                this->params.size_n, this->params.size_m, this->params.min_hits,
+                (int) adaptive_suffix, min_draft_len);
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            cooldown[seq_id]       = 0;
+            streak[seq_id]         = 0;
+            last_draft_len[seq_id] = 0;
+        }
     }
 
     bool process(const common_batch & /*batch*/) override {
         // TODO: implement
         return true;
+    }
+
+    llama_tokens draft_adaptive_suffix(llama_seq_id seq_id, const llama_tokens & tokens, llama_token sampled) {
+        llama_tokens out;
+        const size_t cur_len = tokens.size();
+        const int32_t n_min  = std::max<int32_t>(2, config.size_ngram);
+        const int32_t m_max  = std::max<int32_t>(1, config.size_mgram);
+        if (cur_len < (size_t) (n_min + min_draft_len)) {
+            return out;
+        }
+
+        // Virtual history H[0..cur_len-1] = tokens, H[cur_len] = sampled.
+        // Scan backwards (capped at 64K tokens for O(1) latency) for earlier positions p < cur_len
+        // where H[p] == sampled and maximize suffix match length (preferring most recent on ties).
+        constexpr int32_t max_match_scan = 24;
+        constexpr size_t  max_window     = 65536;
+        int32_t best_len = 0;
+        size_t  best_p   = 0;
+        bool    ambiguous = false;
+
+        const size_t p_end = cur_len - 1;
+        const size_t p_beg = std::max<size_t>((size_t) (n_min - 1), cur_len > max_window ? cur_len - max_window : 0);
+        for (size_t p = p_end; p >= p_beg; --p) {
+            if (tokens[p] != sampled) {
+                if (p == p_beg) break;
+                continue;
+            }
+            const size_t avail = cur_len - p; // continuation tokens available at p+1 .. cur_len
+            if (avail < (size_t) min_draft_len) {
+                if (p == p_beg) break;
+                continue;
+            }
+            int32_t mlen = 1;
+            const int32_t lim = (int32_t) std::min<size_t>((size_t) max_match_scan, p + 1);
+            while (mlen < lim && tokens[p - mlen] == tokens[cur_len - mlen]) {
+                ++mlen;
+            }
+            if (mlen >= n_min) {
+                if (mlen > best_len) {
+                    best_len  = mlen;
+                    best_p    = p;
+                    ambiguous = false;
+                    if (best_len >= max_match_scan) {
+                        break;
+                    }
+                } else if (mlen == best_len) {
+                    const llama_token next_best = (best_p + 1 < cur_len) ? tokens[best_p + 1] : sampled;
+                    const llama_token next_cur  = (p + 1 < cur_len) ? tokens[p + 1] : sampled;
+                    if (next_cur != next_best) {
+                        ambiguous = true;
+                    }
+                }
+            }
+            if (p == p_beg) break;
+        }
+
+        if (best_len < n_min) {
+            return out;
+        }
+
+        // If the longest suffix match appears with conflicting continuations and we are not in a copy streak,
+        // let the neural drafter (DFlash-2) resolve the branch rather than guessing blindly.
+        if (ambiguous && streak[seq_id] == 0 && best_len < n_min + 3) {
+            return out;
+        }
+
+        // Cooldown guard: after a low-acceptance misfire, only preempt neural draft on an extra-strong match
+        if (cooldown[seq_id] > 0 && best_len < std::max(n_min + 3, 9)) {
+            return out;
+        }
+
+        // Streak-ramping adaptive draft horizon:
+        // Probe short (6..8) on cold matches to avoid paying pp16 verify cost on brief identifier copies;
+        // ramp aggressively to 12 -> m_max once an active verbatim copy streak is confirmed.
+        int32_t target_len = 6;
+        if (streak[seq_id] >= 2) {
+            target_len = m_max;
+        } else if (streak[seq_id] == 1) {
+            target_len = std::min(m_max, std::max(12, m_max * 3 / 4));
+        } else if (best_len >= n_min + 6) {
+            target_len = std::min(m_max, 12);
+        } else if (best_len >= n_min + 2) {
+            target_len = std::min(m_max, 8);
+        } else {
+            target_len = std::min(m_max, std::max(min_draft_len, 6));
+        }
+
+        const size_t avail = cur_len - best_p;
+        const size_t draft_len = std::min<size_t>((size_t) target_len, avail);
+        if (draft_len < (size_t) min_draft_len) {
+            return out;
+        }
+
+        out.reserve(draft_len);
+        for (size_t j = 1; j <= draft_len; ++j) {
+            const size_t idx = best_p + j;
+            out.push_back(idx < cur_len ? tokens[idx] : sampled);
+        }
+        last_draft_len[seq_id] = (int32_t) draft_len;
+        return out;
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -2521,12 +2747,36 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 continue;
             }
 
-            *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            if (adaptive_suffix) {
+                *dp.result = draft_adaptive_suffix(seq_id, *dp.prompt, dp.id_last);
+            } else {
+                *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            }
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!adaptive_suffix || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        if (!is_other) {
+            const int32_t ld = last_draft_len[seq_id];
+            if (ld >= 4 && (int32_t) n_accepted >= ld - 1) {
+                streak[seq_id]   = std::min(streak[seq_id] + 1, 8);
+                cooldown[seq_id] = 0;
+            } else if (n_accepted <= 1) {
+                streak[seq_id]   = 0;
+                cooldown[seq_id] = 3;
+            } else {
+                streak[seq_id]   = 0;
+                cooldown[seq_id] = (ld >= 8 && n_accepted <= 2) ? 2 : 0;
+            }
+        } else {
+            streak[seq_id] = 0;
+            if (cooldown[seq_id] > 0) {
+                cooldown[seq_id]--;
+            }
+        }
     }
 };
 
@@ -3776,14 +4026,30 @@ void common_speculative_print_stats(const common_speculative * spec) {
             str_stats = ", #mean acc len = " + oss.str() + ", #acc rate/pos = (" + tmp.str() + ")";
         }
 
-        SPC_TRC("statistics %16s: #calls(b,g,a) = %4zu %6zu %6zu, #gen drafts = %6zu, #acc drafts = %5zu, #gen tokens = %6zu, #acc tokens = %5zu%s%s\n",
-                common_speculative_type_to_str(impl->type).c_str(),
-                impl->n_call_begin, impl->n_call_draft, impl->n_call_accept,
-                impl->n_gen_drafts,
-                impl->n_acc_drafts,
-                impl->n_gen_tokens,
-                impl->n_acc_tokens,
-                str_stats.c_str(),
-                str_perf.c_str());
+        static const bool force_inf = []() {
+            const char * v = std::getenv("LLAMA_SPEC_STATS");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        if (force_inf) {
+            SPC_INF("statistics %16s: #calls(b,g,a) = %4zu %6zu %6zu, #gen drafts = %6zu, #acc drafts = %5zu, #gen tokens = %6zu, #acc tokens = %5zu%s%s\n",
+                    common_speculative_type_to_str(impl->type).c_str(),
+                    impl->n_call_begin, impl->n_call_draft, impl->n_call_accept,
+                    impl->n_gen_drafts,
+                    impl->n_acc_drafts,
+                    impl->n_gen_tokens,
+                    impl->n_acc_tokens,
+                    str_stats.c_str(),
+                    str_perf.c_str());
+        } else {
+            SPC_TRC("statistics %16s: #calls(b,g,a) = %4zu %6zu %6zu, #gen drafts = %6zu, #acc drafts = %5zu, #gen tokens = %6zu, #acc tokens = %5zu%s%s\n",
+                    common_speculative_type_to_str(impl->type).c_str(),
+                    impl->n_call_begin, impl->n_call_draft, impl->n_call_accept,
+                    impl->n_gen_drafts,
+                    impl->n_acc_drafts,
+                    impl->n_gen_tokens,
+                    impl->n_acc_tokens,
+                    str_stats.c_str(),
+                    str_perf.c_str());
+        }
     }
 }
