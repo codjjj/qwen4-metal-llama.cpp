@@ -1864,6 +1864,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe(
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_spec_budget(ggml_metal_library_t lib) {
+    const char * base = "kernel_moe_spec_budget_f32";
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+    }
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce(ggml_metal_library_t lib, int32_t n_expert_used) {
     char base[256];
     char name[256];

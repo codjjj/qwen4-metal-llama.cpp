@@ -1363,6 +1363,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    const int64_t k_used = [&]() {
+        static const int env_k = []() {
+            const char * v = std::getenv("QWEN4_MOE_TOP_K");
+            return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+        }();
+        if (env_k > 0 && env_k < n_expert_used) {
+            return (int64_t) env_k;
+        }
+        return (int64_t) n_expert_used;
+    }();
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1370,7 +1381,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             model.layers[il].ffn_gate_exps,
             model.layers[il].ffn_down_exps,
             nullptr,
-            n_expert, n_expert_used,
+            n_expert, k_used,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,

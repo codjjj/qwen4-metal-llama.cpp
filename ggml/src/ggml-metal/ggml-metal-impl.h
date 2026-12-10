@@ -1319,7 +1319,18 @@ typedef struct {
     float    clamp;
     float    bias;
     float    scale;
+    float    top_p;     // dynamic cumulative-mass pruning threshold (<= 0 or >= 1 disables)
+    int32_t  top_k_min; // minimum active experts kept when top_p is active
 } ggml_metal_kargs_topk_moe;
+
+typedef struct {
+    int32_t  n_tokens;
+    int32_t  n_expert;
+    int32_t  top_k;
+    int32_t  budget;
+    uint64_t nb1_ids;
+    float    scale;
+} ggml_metal_kargs_moe_spec_budget;
 
 typedef struct {
     int32_t ne00; // n_embd

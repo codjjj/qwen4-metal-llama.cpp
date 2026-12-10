@@ -550,6 +550,20 @@ kernel void kernel_topk_moe_f32(
         }
     }
 
+    if (args.top_p > 0.0f && args.top_p < 1.0f && top_k <= 32) {
+        simdgroup_barrier(mem_flags::mem_device);
+        const float p_lane      = lane < top_k ? output_weights[0] : 0.0f;
+        const float wt_sum_full = simd_sum(p_lane);
+        const float prefix_excl = simd_prefix_exclusive_sum(p_lane);
+        const float thresh      = args.top_p * wt_sum_full;
+        const bool  keep        = (lane < top_k) && (lane < args.top_k_min || prefix_excl < thresh);
+        if (lane < top_k && !keep) {
+            output_weights[0] = 0.0f;
+            ids_row[lane]     = -1;
+        }
+        wt_sum = keep ? p_lane : 0.0f;
+    }
+
     if (FC_topk_moe_with_norm) {
         wt_sum = simd_sum(wt_sum);
         wt_sum = max(wt_sum, args.clamp) + args.bias;
@@ -563,6 +577,123 @@ kernel void kernel_topk_moe_f32(
         const int idx = i * 32 + lane;
         if (idx < top_k) {
             weights_row[idx] = output_weights[i] * args.scale;
+        }
+    }
+}
+
+// MoE-Spec batch-level expert budgeting for speculative verify batches (n_tokens in [2..16], n_expert <= 256).
+// Preserves exact top-k on token 0 (anchor), ranks all experts by summed router mass across the batch,
+// keeps top `budget` unique experts, marks pruned slots as -1/0.0, and renormalizes surviving weights per token.
+kernel void kernel_moe_spec_budget_f32(
+        constant ggml_metal_kargs_moe_spec_budget & args,
+        device       float * weights,
+        device     int32_t * ids,
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uchar keep_exp[256];
+    threadgroup float sg_max_v[8];
+    threadgroup int   sg_max_i[8];
+    threadgroup int   chosen_id;
+
+    const int ids_stride = (int) (args.nb1_ids / sizeof(int32_t));
+    float my_s = -1.0f;
+
+    if ((int) tid < args.n_expert) {
+        float mass = 0.0f;
+        bool on_anchor = false;
+        bool is_top1   = false;
+        for (int t = 0; t < args.n_tokens; ++t) {
+            device const int32_t * id_row = ids + t * ids_stride;
+            device const float   * wt_row = weights + t * args.top_k;
+            for (int k = 0; k < args.top_k; ++k) {
+                if (id_row[k] == (int) tid) {
+                    mass += wt_row[k];
+                    if (t == 0) on_anchor = true;
+                    if (k == 0) is_top1   = true;
+                }
+            }
+        }
+        if (on_anchor) {
+            my_s = 1e6f + mass;
+        } else if (is_top1) {
+            my_s = 1e3f + mass;
+        } else if (mass > 0.0f) {
+            my_s = mass;
+        }
+    }
+    keep_exp[tid] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int b = 0; b < args.budget; ++b) {
+        float v = my_s;
+        int   idx = (int) tid;
+        FOR_UNROLL (int mask = 16; mask > 0; mask >>= 1) {
+            const float ov = simd_shuffle_xor(v, mask);
+            const int   oi = simd_shuffle_xor(idx, mask);
+            if (ov > v || (ov == v && oi < idx)) {
+                v   = ov;
+                idx = oi;
+            }
+        }
+        if (tiisg == 0) {
+            sg_max_v[sgitg] = v;
+            sg_max_i[sgitg] = idx;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0) {
+            float bv = -1.0f;
+            int   bi = -1;
+            for (int s = 0; s < 8; ++s) {
+                if (sg_max_v[s] > bv || (sg_max_v[s] == bv && sg_max_i[s] < bi)) {
+                    bv = sg_max_v[s];
+                    bi = sg_max_i[s];
+                }
+            }
+            if (bv > 0.0f && bi >= 0 && bi < 256) {
+                keep_exp[bi] = 1;
+                chosen_id = bi;
+            } else {
+                chosen_id = -1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int c = chosen_id;
+        if (c < 0) {
+            break;
+        }
+        if ((int) tid == c) {
+            my_s = -1.0f;
+        }
+    }
+
+    // Prune non-anchor tokens (t >= 1) and renormalize surviving weights
+    const int t = (int) tid;
+    if (t >= 1 && t < args.n_tokens) {
+        device int32_t * id_row = ids + t * ids_stride;
+        device float   * wt_row = weights + t * args.top_k;
+        float sum = 0.0f;
+        int kept = 0;
+        for (int k = 0; k < args.top_k; ++k) {
+            const int id = id_row[k];
+            if (id >= 0 && id < 256 && keep_exp[id]) {
+                sum += wt_row[k];
+                kept++;
+            }
+        }
+        if (kept > 0 && sum > 0.0f) {
+            const float inv = args.scale / sum;
+            for (int k = 0; k < args.top_k; ++k) {
+                const int id = id_row[k];
+                if (id >= 0 && id < 256 && keep_exp[id]) {
+                    wt_row[k] *= inv;
+                } else {
+                    id_row[k] = -1;
+                    wt_row[k] = 0.0f;
+                }
+            }
         }
     }
 }

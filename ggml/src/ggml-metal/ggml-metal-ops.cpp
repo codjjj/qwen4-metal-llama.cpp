@@ -6346,13 +6346,32 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
         scale = ggml_get_op_params_f32(weights, 0);
     }
 
+    static const float moe_top_p = []() {
+        const char * v = std::getenv("QWEN4_MOE_TOP_P");
+        return (v != nullptr && v[0] != '\0') ? std::strtof(v, nullptr) : 0.0f;
+    }();
+    static const int32_t moe_top_k_min = []() {
+        const char * v = std::getenv("QWEN4_MOE_TOP_K_MIN");
+        return (v != nullptr && v[0] != '\0') ? std::max(1, std::atoi(v)) : 4;
+    }();
+    static const int32_t moe_top_p_max_tokens = []() {
+        const char * v = std::getenv("QWEN4_MOE_TOP_P_MAX_TOKENS");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+    }();
+
+    const bool use_top_p = with_norm && n_expert_used <= 32 &&
+            moe_top_p > 0.0f && moe_top_p < 1.0f &&
+            (moe_top_p_max_tokens <= 0 || n_tokens <= moe_top_p_max_tokens);
+
     ggml_metal_kargs_topk_moe args = {
         /*.ne01      =*/ (int32_t) n_tokens,
         /*.nb01      =*/ logits->nb[1],
         /*.nb1_ids   =*/ ids->nb[1],
-        /*.clamp =*/ clamp,
-        /*.bias  =*/ bias,
-        /*.scale =*/ scale,
+        /*.clamp     =*/ clamp,
+        /*.bias      =*/ bias,
+        /*.scale     =*/ scale,
+        /*.top_p     =*/ use_top_p ? moe_top_p : 0.0f,
+        /*.top_k_min =*/ std::min<int32_t>(moe_top_k_min, (int32_t) n_expert_used),
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_topk_moe(lib, (int32_t) n_expert, (int32_t) n_expert_used,
@@ -6366,6 +6385,32 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(prob_bias ? prob_bias : logits), 4);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) n_tokens, 1, 1, 32, 1, 1);
+
+    // Optional MoE-Spec batch-level expert verification budget (QWEN4_MOE_SPEC_BUDGET=B):
+    // Caps unique active experts across speculative verify batches (n_tokens in [2..16])
+    // while keeping token 0 (the anchor token) 100% exact top-k.
+    static const int32_t moe_spec_budget = []() {
+        const char * v = std::getenv("QWEN4_MOE_SPEC_BUDGET");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+    }();
+    if (moe_spec_budget > 0 && with_norm && n_tokens >= 2 && n_tokens <= 16 &&
+            n_expert <= 256 && n_expert_used <= 32 && moe_spec_budget < n_expert) {
+        ggml_metal_op_concurrency_reset(ctx);
+        ggml_metal_kargs_moe_spec_budget bargs = {
+            /*.n_tokens =*/ (int32_t) n_tokens,
+            /*.n_expert =*/ (int32_t) n_expert,
+            /*.top_k    =*/ (int32_t) n_expert_used,
+            /*.budget   =*/ std::max<int32_t>(moe_spec_budget, (int32_t) (n_expert_used + n_tokens - 1)),
+            /*.nb1_ids  =*/ ids->nb[1],
+            /*.scale    =*/ scale,
+        };
+        auto bpipe = ggml_metal_library_get_pipeline_moe_spec_budget(lib);
+        ggml_metal_encoder_set_pipeline(enc, bpipe);
+        ggml_metal_encoder_set_bytes   (enc, &bargs, sizeof(bargs), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weights), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids),     2);
+        ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 256, 1, 1);
+    }
 
     ctx->count_fusions(fusion);
 
