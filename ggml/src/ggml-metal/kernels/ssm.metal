@@ -1,7 +1,8 @@
 #include "common.h"
 
-constant bool FC_ssm_conv_silu [[function_constant(FC_SSM_CONV + 1)]];
-constant int  FC_ssm_conv_nc    [[function_constant(FC_SSM_CONV + 2)]];
+constant bool FC_ssm_conv_silu           [[function_constant(FC_SSM_CONV + 1)]];
+constant int  FC_ssm_conv_nc             [[function_constant(FC_SSM_CONV + 2)]];
+constant bool FC_ssm_conv_state_has_cols [[function_constant(FC_SSM_CONV + 3)]];
 
 // ref: ggml.c:ggml_compute_forward_ssm_conv_f32
 kernel void kernel_ssm_conv_f32_f32(
@@ -12,9 +13,13 @@ kernel void kernel_ssm_conv_f32_f32(
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]) {
-    const int64_t ir = tgpig.x;
+    const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
     const int64_t i2 = tgpig.y;
     const int64_t i3 = tgpig.z;
+
+    if (ir >= args.ne01) {
+        return;
+    }
 
     const int64_t nc  = FC_ssm_conv_nc;
   //const int64_t ncs = args.ne00;
@@ -43,9 +48,13 @@ kernel void kernel_ssm_conv_f32_f32_4(
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]) {
-    const int64_t ir = tgpig.x;
+    const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
     const int64_t i2 = tgpig.y;
     const int64_t i3 = tgpig.z;
+
+    if (ir >= args.ne01) {
+        return;
+    }
 
     const int64_t nc  = FC_ssm_conv_nc;
   //const int64_t ncs = args.ne00;
@@ -64,6 +73,74 @@ kernel void kernel_ssm_conv_f32_f32_4(
     }
 
     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+}
+
+// Fused conv state/history gather + concat + state store + d_conv=4 depthwise conv + SiLU
+kernel void kernel_ssm_conv_state_f32(
+        constant ggml_metal_kargs_ssm_conv_state & args,
+        device const float   * state,
+        device const int32_t * cols,
+        device const float   * x,
+        device const float   * w_ptr,
+        device       float   * dst,
+        device       float   * store_ptr,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    constexpr int d_conv = 4;
+
+    const int64_t bidx = tgpig.x;
+    const int64_t c    = (int64_t) tgpig.y * ntg.x + tpitg.x;
+    if (c >= args.nr) {
+        return;
+    }
+
+    device const float * w_row = (device const float *) ((device const char *) w_ptr + c * args.w_nb1);
+    float w[d_conv];
+    FOR_UNROLL (int j = 0; j < d_conv; ++j) {
+        w[j] = w_row[j];
+    }
+
+    device const float * s_seq = state + bidx * args.state_ss + c * args.state_sc;
+    device const float * x_seq = x     + bidx * args.x_ss     + c;
+
+    // read the window before writing store (store may alias state in place)
+    float win[d_conv - 1];
+    FOR_UNROLL (int j = 0; j < d_conv - 1; ++j) {
+        const int64_t jc = FC_ssm_conv_state_has_cols
+            ? (int64_t) cols[bidx * args.cols_ss + j]
+            : (int64_t) j;
+        win[j] = s_seq[jc * args.state_sj];
+    }
+
+    float xv[d_conv];
+    const int64_t n_t = args.n_t;
+    device char * y_seq = (device char *) dst + bidx * args.dst_nb2 + c * sizeof(float);
+
+    for (int64_t i = 0; i < n_t; ++i) {
+        if (i == 0) {
+            xv[0] = win[0];
+            xv[1] = win[1];
+            xv[2] = win[2];
+            xv[3] = x_seq[0];
+        } else {
+            xv[(i - 1) & 3] = x_seq[i * args.x_st];
+        }
+
+        float sumf = 0.0f;
+        FOR_UNROLL (int j = 0; j < d_conv; ++j) {
+            sumf += xv[(i + j) & 3] * w[j];
+        }
+        *(device float *) (y_seq + i * args.dst_nb1) = sumf / (1.0f + exp(-sumf));
+    }
+
+    device float * st_seq = store_ptr + bidx * args.store_ss + c * args.store_sc;
+    const int64_t first = (d_conv - 1) + n_t - args.n_dst;
+    for (int64_t k = 0; k < args.n_dst; ++k) {
+        const int64_t idx = first + k;
+        const float val = (idx < d_conv - 1) ? win[idx] : x_seq[(idx - (d_conv - 1)) * args.x_st];
+        st_seq[k * args.store_sj] = val;
+    }
 }
 
 constant short FC_ssm_conv_bs   [[function_constant(FC_SSM_CONV + 0)]];

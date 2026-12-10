@@ -984,6 +984,25 @@ typedef struct {
 } ggml_metal_kargs_ssm_conv;
 
 typedef struct {
+    int64_t  nr;       // channels C
+    int64_t  n_t;      // tokens per seq
+    int64_t  n_s;      // sequences
+    int64_t  n_dst;    // columns to store back
+    int64_t  state_sc; // channel stride in floats
+    int64_t  state_sj; // column stride in floats
+    int64_t  state_ss; // seq stride in floats
+    int64_t  cols_ss;  // cols seq stride in int32s
+    int64_t  x_st;     // x token stride in floats
+    int64_t  x_ss;     // x seq stride in floats
+    int64_t  store_sc; // store channel stride in floats
+    int64_t  store_sj; // store column stride in floats
+    int64_t  store_ss; // store seq stride in floats
+    uint64_t w_nb1;    // weight channel stride in bytes
+    uint64_t dst_nb1;  // output token stride in bytes
+    uint64_t dst_nb2;  // output seq stride in bytes
+} ggml_metal_kargs_ssm_conv_state;
+
+typedef struct {
     int64_t  d_state;
     int64_t  d_inner;
     int64_t  n_head;
@@ -1069,6 +1088,14 @@ typedef struct {
     uint64_t nb81;   // pend_gb
     uint64_t nb82;
     uint64_t nb83;
+    int32_t  sb1;      // beta/alpha head stride in floats (prologue)
+    int32_t  sb2;      // beta/alpha token stride in floats (prologue)
+    int32_t  sb3;      // beta/alpha seq stride in floats (prologue)
+    float    pro_eps;  // rms_norm eps (prologue)
+    float    pro_qk_scale; // post-rms_norm scale on q and k (prologue)
+    int32_t  n_st;     // replay: number of new tokens stored into pending caches
+    uint64_t st2[4];   // replay store token stride in floats (k, v, g, beta)
+    uint64_t st3[4];   // replay store seq stride in floats (k, v, g, beta)
 } ggml_metal_kargs_gated_delta_net;
 
 typedef struct {

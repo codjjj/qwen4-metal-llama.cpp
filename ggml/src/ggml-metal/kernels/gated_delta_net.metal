@@ -1,11 +1,31 @@
 #include "common.h"
 
-constant short FC_gated_delta_net_ne20    [[function_constant(FC_GATED_DELTA_NET + 0)]];
-constant short FC_gated_delta_net_ne30    [[function_constant(FC_GATED_DELTA_NET + 1)]];
-constant short FC_gated_delta_net_K       [[function_constant(FC_GATED_DELTA_NET + 2)]];
-constant bool  FC_gated_delta_net_rep     [[function_constant(FC_GATED_DELTA_NET + 3)]];
-constant bool  FC_gated_delta_net_s_f16   [[function_constant(FC_GATED_DELTA_NET + 4)]];
-constant bool  FC_gated_delta_net_out_f16 [[function_constant(FC_GATED_DELTA_NET + 5)]];
+constant short FC_gated_delta_net_ne20     [[function_constant(FC_GATED_DELTA_NET + 0)]];
+constant short FC_gated_delta_net_ne30     [[function_constant(FC_GATED_DELTA_NET + 1)]];
+constant short FC_gated_delta_net_K        [[function_constant(FC_GATED_DELTA_NET + 2)]];
+constant bool  FC_gated_delta_net_rep      [[function_constant(FC_GATED_DELTA_NET + 3)]];
+constant bool  FC_gated_delta_net_s_f16    [[function_constant(FC_GATED_DELTA_NET + 4)]];
+constant bool  FC_gated_delta_net_out_f16  [[function_constant(FC_GATED_DELTA_NET + 5)]];
+constant bool  FC_gated_delta_net_prologue [[function_constant(FC_GATED_DELTA_NET + 6)]];
+constant bool  FC_gated_delta_net_store_in [[function_constant(FC_GATED_DELTA_NET + 7)]];
+
+static inline float gdn_log1p(float x) {
+    const float y  = x / (2.0f + x);
+    const float y2 = y * y;
+    float p = 1.0f / 13.0f;
+    p = p * y2 + 1.0f / 11.0f;
+    p = p * y2 + 1.0f / 9.0f;
+    p = p * y2 + 1.0f / 7.0f;
+    p = p * y2 + 1.0f / 5.0f;
+    p = p * y2 + 1.0f / 3.0f;
+    p = p * y2 + 1.0f;
+    const float s = 2.0f * y * p;
+    const float l = precise::log(1.0f + x);
+    const bool in_series = (x >= -0.5f) && (x <= 1.0f);
+    const bool tiny      = fabs(x) < 2.5e-38f;
+    const float r = select(l, s, in_series);
+    return select(r, x, tiny);
+}
 
 #if 1
 template<short NSG>
@@ -73,6 +93,12 @@ kernel void kernel_gated_delta_net_impl(
         device const char * pv,
         device const char * pgb,
         device const char * n_rep,
+        device const char * pro_dt,
+        device const char * pro_a,
+        device       char * st_k,
+        device       char * st_v,
+        device       char * st_g,
+        device       char * st_b,
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]])  {
@@ -110,8 +136,12 @@ kernel void kernel_gated_delta_net_impl(
     device const float * k_ptr = (device const float *) (k + i23*args.nb13 + i11*args.nb11);
     device const float * v_ptr = (device const float *) (v + i23*args.nb23 + i21*args.nb21);
 
-    device const float * b_ptr = (device const float *) (b) + (i23*args.ne22*args.ne21 + i21);
-    device const float * g_ptr = (device const float *) (g) + (i23*args.ne22*args.ne21 + i21)*G;
+    device const float * b_ptr = FC_gated_delta_net_prologue
+        ? (device const float *) (b) + i23*args.sb3 + i21*args.sb1
+        : (device const float *) (b) + (i23*args.ne22*args.ne21 + i21);
+    device const float * g_ptr = FC_gated_delta_net_prologue
+        ? (device const float *) (g) + i23*args.sb3 + i21*args.sb1
+        : (device const float *) (g) + (i23*args.ne22*args.ne21 + i21)*G;
 
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K, only slots 0..n_tokens-1 are written; older slots are caller-owned.
@@ -191,16 +221,64 @@ kernel void kernel_gated_delta_net_impl(
     }
 
     for (short t = 0; t < args.ne22; t++) {
+        float qv[NSG];
+        float kv[NSG];
+        FOR_UNROLL (short j = 0; j < NSG; j++) {
+            const short is = tx*NSG + j;
+            qv[j] = q_ptr[is];
+            kv[j] = k_ptr[is];
+        }
+
+        float b_val = b_ptr[0];
+        float g_log = (G == 1) ? g_ptr[0] : 0.0f;
+
+        if (FC_gated_delta_net_prologue) {
+            float q_ss = 0.0f;
+            float k_ss = 0.0f;
+            FOR_UNROLL (short j = 0; j < NSG; j++) {
+                q_ss += qv[j] * qv[j];
+                k_ss += kv[j] * kv[j];
+            }
+            const float q_sc = 1.0f / sqrt(simd_sum(q_ss) / (float) S_v + args.pro_eps);
+            const float k_sc = 1.0f / sqrt(simd_sum(k_ss) / (float) S_v + args.pro_eps);
+            FOR_UNROLL (short j = 0; j < NSG; j++) {
+                qv[j] = (qv[j] * q_sc) * args.pro_qk_scale;
+                kv[j] = (kv[j] * k_sc) * args.pro_qk_scale;
+            }
+
+            b_val = 1.0f / (1.0f + exp(-b_val));
+            const float alpha = g_log + ((device const float *) pro_dt)[i21];
+            g_log = select(gdn_log1p(precise::exp(alpha)), alpha, alpha > 20.0f) * ((device const float *) pro_a)[i21];
+        }
+
+        const float v_val = v_ptr[i20];
+
+        if (FC_gated_delta_net_store_in && t < args.n_st) {
+            const bool first = (tgpig.x == 0 && ty == 0);
+            if (first && i21 < (uint) args.ne11) {
+                device float * dk = (device float *) st_k + i23*args.st3[0] + (uint) t*args.st2[0] + i21*S_v;
+                FOR_UNROLL (short j = 0; j < NSG; j++) {
+                    dk[tx*NSG + j] = kv[j];
+                }
+            }
+            if (tx == 0) {
+                ((device float *) st_v)[i23*args.st3[1] + (uint) t*args.st2[1] + i21*S_v + i20] = v_val;
+            }
+            if (first && tx == 0) {
+                ((device float *) st_g)[i23*args.st3[2] + (uint) t*args.st2[2] + i21] = g_log;
+                ((device float *) st_b)[i23*args.st3[3] + (uint) t*args.st2[3] + i21] = b_val;
+            }
+        }
+
         float s_k = 0.0f;
 
         if (G == 1) {
-            const float g_exp = exp(g_ptr[0]);
+            const float g_exp = exp(g_log);
 
             FOR_UNROLL (short j = 0; j < NSG; j++) {
-                const short is = tx*NSG + j;
                 ls[j] *= g_exp;
 
-                s_k += ls[j]*k_ptr[is];
+                s_k += ls[j]*kv[j];
             }
         } else {
             // KDA
@@ -208,21 +286,20 @@ kernel void kernel_gated_delta_net_impl(
                 const short is = tx*NSG + j;
                 ls[j] *= exp(g_ptr[is]);
 
-                s_k += ls[j]*k_ptr[is];
+                s_k += ls[j]*kv[j];
             }
         }
 
         s_k = simd_sum(s_k);
 
-        const float d = (v_ptr[i20] - s_k)*b_ptr[0];
+        const float d = (v_val - s_k)*b_val;
 
         float y = 0.0f;
 
         FOR_UNROLL (short j = 0; j < NSG; j++) {
-            const short is = tx*NSG + j;
-            ls[j] += k_ptr[is]*d;
+            ls[j] += kv[j]*d;
 
-            y += ls[j]*q_ptr[is];
+            y += ls[j]*qv[j];
         }
 
         y = simd_sum(y);
@@ -235,8 +312,8 @@ kernel void kernel_gated_delta_net_impl(
         k_ptr += args.ns12;
         v_ptr += args.ns22;
 
-        b_ptr += args.ne21;
-        g_ptr += args.ne21*G;
+        b_ptr += FC_gated_delta_net_prologue ? args.sb2 : args.ne21;
+        g_ptr += FC_gated_delta_net_prologue ? args.sb2 : args.ne21*G;
 
         if (K > 1) {
             const int target_slot = (int)args.ne22 - 1 - (int)t;
