@@ -1767,59 +1767,86 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_iq_grp(ggml_metal_library_t lib, const ggml_tensor * op, bool fused) {
     const ggml_type tsrc0 = op->src[0]->type;
     const int64_t   ne01  = op->src[0]->ne[1];
+    const int64_t   ne21  = op->src[2]->ne[1];
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
 
-    const char * kname = nullptr;
-    int    nr0  = 16; // 8 * NT
+    // Must match iq_grp_hybrid_ntile(args.ne21) in mul_mm.metal
+    const int fm_max = (ne21 <= 11) ? 1 : ((ne21 <= 36) ? 2 : 4);
+
+    char   kname[128];
+    int    nr0  = 16; // 8 * NT * R_OUTER
     int    nsg  = 4;
     size_t smem = 8192;
 
     switch (tsrc0) {
         case GGML_TYPE_IQ2_XS:
-            kname = fused ? "kernel_mul_mm_id_iq_grp_swiglu_iq2_xs_f32_nt2_s4"
-                          : "kernel_mul_mm_id_iq_grp_iq2_xs_f32_nt2_s4";
+            if (fm_max == 2) {
+                snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_%siq2_xs_f32_nt1_s4_ro2_fm2",
+                         fused ? "swiglu_" : "");
+            } else {
+                snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_%siq2_xs_f32_nt2_s4_fm%d",
+                         fused ? "swiglu_" : "", fm_max);
+            }
             nr0  = 16;
             nsg  = 4;
             smem = 8192;
             break;
         case GGML_TYPE_IQ3_XXS:
-            if (fused) {
-                kname = "kernel_mul_mm_id_iq_grp_swiglu_iq3_xxs_f32_nt2_s4";
-                nr0  = 16;
-                nsg  = 4;
-            } else if (ne01 >= 1024) {
-                kname = "kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt4_s4";
-                nr0  = 32;
-                nsg  = 4;
+            if (fused || ne01 < 1024) {
+                if (fm_max == 2) {
+                    snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_%siq3_xxs_f32_nt1_s4_ro2_fm2",
+                             fused ? "swiglu_" : "");
+                } else {
+                    snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_%siq3_xxs_f32_nt2_s4_fm%d",
+                             fused ? "swiglu_" : "", fm_max);
+                }
+                nr0 = 16;
+                nsg = 4;
+            } else if (fm_max == 1) {
+                snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt4_s4_fm1");
+                nr0 = 32;
+                nsg = 4;
+            } else if (fm_max == 2) {
+                snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt1_s4_ro4_fm2");
+                nr0 = 32;
+                nsg = 4;
             } else {
-                kname = "kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt2_s4";
-                nr0  = 16;
-                nsg  = 4;
+                snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt2_s4_ro2_fm4");
+                nr0 = 32;
+                nsg = 4;
             }
             smem = 2048;
             break;
         case GGML_TYPE_IQ2_S: {
-            const int64_t ne21 = op->src[2]->ne[1];
-            const bool use_h4  = props_dev->max_theadgroup_memory_size >= 16384 && (ne01 >= 1024 || (fused && ne21 >= 128));
-            if (fused) {
-                if (use_h4) {
-                    kname = "kernel_mul_mm_id_iq_grp_swiglu_iq2_s_f32_nt2_s8_h4";
-                    nr0  = 16;
-                    nsg  = 8;
-                    smem = 16384;
+            const bool use_h4 = props_dev->max_theadgroup_memory_size >= 16384;
+            if (use_h4) {
+                if (!fused && ne01 >= 1024) {
+                    if (fm_max == 2) {
+                        snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_iq2_s_f32_nt1_s8_ro4_h4_fm2");
+                    } else {
+                        snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s8_ro2_h4_fm%d", fm_max);
+                    }
+                    nr0 = 32; // 256 rows/TG -> halves 16 KB LUT copies on down proj
                 } else {
-                    kname = "kernel_mul_mm_id_iq_grp_swiglu_iq2_s_f32_nt2_s4_u64";
-                    nr0  = 16;
-                    nsg  = 4;
-                    smem = 8192;
+                    if (fm_max == 2) {
+                        snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_%siq2_s_f32_nt1_s8_ro2_h4_fm2",
+                                 fused ? "swiglu_" : "");
+                    } else {
+                        snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_%siq2_s_f32_nt2_s8_h4_fm%d",
+                                 fused ? "swiglu_" : "", fm_max);
+                    }
+                    nr0 = 16;
                 }
-            } else if (use_h4) {
-                kname = "kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s8_h4";
-                nr0  = 16;
                 nsg  = 8;
                 smem = 16384;
             } else {
-                kname = "kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s4_u64";
+                if (fm_max == 2) {
+                    snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_%siq2_s_f32_nt1_s4_ro2_u64_fm2",
+                             fused ? "swiglu_" : "");
+                } else {
+                    snprintf(kname, sizeof(kname), "kernel_mul_mm_id_iq_grp_%siq2_s_f32_nt2_s4_u64_fm%d",
+                             fused ? "swiglu_" : "", fm_max);
+                }
                 nr0  = 16;
                 nsg  = 4;
                 smem = 8192;
@@ -1836,7 +1863,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_iq_grp
     }
 
     res.nr0  = nr0;
-    res.nr1  = 8;
+    res.nr1  = 8 * fm_max;
     res.nsg  = nsg;
     res.smem = smem;
 
