@@ -30,6 +30,15 @@
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
+// LLAMA_SPEC_PROF=1: step times with the statistics, 2: also one log line per step
+static int common_speculative_prof_level() {
+    static const int level = []() {
+        const char * v = std::getenv("LLAMA_SPEC_PROF");
+        return v != nullptr && v[0] != '\0' && v[0] != '0' ? std::max(1, std::atoi(v)) : 0;
+    }();
+    return level;
+}
+
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
 // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
 static void spec_retune(
@@ -221,7 +230,7 @@ struct common_speculative_horizon {
     std::vector<int32_t> n_decode;
     std::vector<uint8_t> seq_seen; // scratch
 
-    // a greedy DFlash-2 drafter runs after the suffix matcher and checks its weak drafts
+    // a greedy DFlash-2 drafter runs right after the suffix matcher and checks its weak drafts
     bool has_dflash2 = false;
     std::vector<llama_tokens> weak_draft; // per seq, set by the suffix matcher and taken by DFlash-2
     std::vector<int32_t> weak_confirmed;  // per seq, tokens of the weak draft in the draft of DFlash-2
@@ -312,8 +321,10 @@ struct common_speculative_horizon {
         return t_prior[m] * std::exp(t_rel[i] * n / (n + 4.0f));
     }
 
+    // draft time without the common factor
     float t_draft() const {
-        return t_draft_prior * std::exp(t_draft_rel);
+        const float n = (float) std::min<uint32_t>(n_draft_obs, 64);
+        return t_draft_prior * std::exp(t_draft_rel * n / (n + 4.0f));
     }
 
     void observe_verify(int32_t m, float ms) {
@@ -327,9 +338,11 @@ struct common_speculative_horizon {
         const float d_load = 0.25f * std::min(std::max(err, -0.7f), 0.7f);
         t_load_log += d_load;
         err        -= d_load;
-        if (t_n[slot] >= 4) {
+        {
             // one slow step must not move the time of its batch size
-            err = std::min(std::max(err, -0.5f), 0.5f);
+            // the first samples may move it far: the machine can be several times faster or slower than the default
+            const float err_max = t_n[slot] >= 4 ? 0.5f : 2.0f;
+            err = std::min(std::max(err, -err_max), err_max);
         }
         // a long mean: the times differ by a few percent only, less than the noise of one step
         t_rel[slot] += std::max(1.0f / 256.0f, 1.0f / (float) (t_n[slot] + 1)) * err;
@@ -349,17 +362,21 @@ struct common_speculative_horizon {
                 t_rel[i] -= mean;
             }
         }
+        // the draft time is relative to the same factor
+        if (n_draft_obs > 0) {
+            t_draft_rel -= mean;
+        }
         t_load_log += mean;
     }
 
     void observe_draft(float ms) {
-        if (t_fixed || ms <= 0.0f) {
+        // the common factor is only right while the step clock gives verify times
+        if (t_fixed || !t_live || ms <= 0.0f) {
             return;
         }
         float err = std::log(ms / t_draft_prior) - t_draft_rel - t_load_log;
-        if (n_draft_obs >= 4) {
-            err = std::min(std::max(err, -0.5f), 0.5f);
-        }
+        const float err_max = n_draft_obs >= 4 ? 0.5f : 2.0f;
+        err = std::min(std::max(err, -err_max), err_max);
         t_draft_rel += std::max(1.0f / 256.0f, 1.0f / (float) (n_draft_obs + 1)) * err;
         n_draft_obs++;
     }
@@ -368,8 +385,8 @@ struct common_speculative_horizon {
     bool checks_weak() const { return enabled && has_dflash2 && (parts & PART_WEAK) && (parts & PART_WIDTH); }
 
     // confs[j]: confidence of draft token j given that the tokens before it were accepted
-    // a draft has no tokens or at least k_min
-    int32_t choose_k(int32_t k_max, int32_t k_min, const float * confs) {
+    // a draft has no tokens or at least k_min, and at least k_floor (a confirmed copy, 0: none)
+    int32_t choose_k(int32_t k_max, int32_t k_min, int32_t k_floor, const float * confs) {
         int32_t best_k = 0;
         if (sweep) {
             best_k = (int32_t) (n_sweep++ % (uint32_t) (k_max + 1));
@@ -388,10 +405,10 @@ struct common_speculative_horizon {
                     best_k    = k;
                 }
             }
-            const int32_t k_first = std::max(1, k_min);
-            if (!t_fixed && t_live && k_max >= k_first) {
-                int32_t k_least = k_first;
-                for (int32_t k = k_first + 1; k <= k_max; ++k) {
+            if (!t_fixed && t_live) {
+                // no draft is a length too: the single-token decode needs its time measured
+                int32_t k_least = 0;
+                for (int32_t k = std::max(1, k_min); k <= k_max; ++k) {
                     if (t_n[slot_of(k + 1)] <= t_n[slot_of(k_least + 1)]) {
                         k_least = k;
                     }
@@ -405,6 +422,7 @@ struct common_speculative_horizon {
         if (best_k < k_min) {
             best_k = 0;
         }
+        best_k = std::max(best_k, k_floor);
         n_choose[std::min(best_k, 15)]++;
         return best_k;
     }
@@ -419,10 +437,10 @@ struct common_speculative_horizon {
         }
     }
 
-    // longest draft of at most len tokens whose batch does not sit just after a step of the verify time
+    // longest draft of at most len and at least len_min tokens whose batch does not sit just after a step of the verify time
     // p_tok: acceptance of one token given that the tokens before it were accepted
-    int32_t snap_len(int32_t len, float p_tok) const {
-        if (!enabled || !(parts & PART_SNAP) || len <= 1) {
+    int32_t snap_len(int32_t len, int32_t len_min, float p_tok) const {
+        if (!enabled || !(parts & PART_SNAP) || len <= std::max(len_min, 1)) {
             return len;
         }
         int32_t best_len  = len;
@@ -433,7 +451,7 @@ struct common_speculative_horizon {
             surv  *= p_tok;
             n_exp += surv;
             // only the tail may be cut: a short draft is the choice of the caller
-            if (2 * k < len) {
+            if (2 * k < len || k < len_min) {
                 continue;
             }
             const float rate = n_exp / t_verify(k + 1);
@@ -442,7 +460,7 @@ struct common_speculative_horizon {
                 best_len  = k;
             }
         }
-        if (best_len < len && !t_fixed) {
+        if (best_len < len && !t_fixed && t_live) {
             // keep the length at cut number 8, 16, 32, ..: its time is measured, a step that is gone ends the cuts
             n_snap++;
             if (n_snap >= 8 && (n_snap & (n_snap - 1)) == 0) {
@@ -1328,6 +1346,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     int32_t swa_bound = 0;
 
     // time split of the drafter calls: KV injection, block decode submit, wait for the block, host walk
+    // only taken with LLAMA_SPEC_PROF
+    const bool prof = common_speculative_prof_level() >= 1;
     int64_t t_inject_us     = 0;
     int64_t t_dft_decode_us = 0;
     int64_t t_dft_sync_us   = 0;
@@ -1545,8 +1565,10 @@ public:
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
 
-        common_time_meas tm(t_inject_us);
-        n_inject_rows += (size_t) n_tokens;
+        common_time_meas tm(t_inject_us, !prof);
+        if (prof) {
+            n_inject_rows += (size_t) n_tokens;
+        }
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
@@ -2070,7 +2092,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
-        const int64_t t_draft_beg = ggml_time_us();
+        // the planner takes the draft time only while the step clock gives verify times
+        const bool timed = horizon != nullptr && horizon->t_live;
+        const int64_t t_draft_beg = timed ? ggml_time_us() : 0;
         int32_t n_drafting = 0;
 
         batch.clear();
@@ -2105,7 +2129,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
-        const int64_t t_decode_beg = ggml_time_us();
+        const int64_t t_decode_beg = prof ? ggml_time_us() : 0;
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -2113,14 +2137,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // waits for the block
-        const int64_t t_sync_beg = ggml_time_us();
+        const int64_t t_sync_beg = prof ? ggml_time_us() : 0;
         const float * lattice = llama_get_embeddings_nextn(ctx_dft);
         GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
-        const int64_t t_walk_beg = ggml_time_us();
-        t_dft_decode_us += t_sync_beg - t_decode_beg;
-        t_dft_sync_us   += t_walk_beg - t_sync_beg;
-        common_time_meas tm_walk(t_dft_walk_us);
+        if (prof) {
+            t_dft_decode_us += t_sync_beg - t_decode_beg;
+            t_dft_sync_us   += ggml_time_us() - t_sync_beg;
+        }
+        common_time_meas tm_walk(t_dft_walk_us, !prof);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
@@ -2310,10 +2335,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     horizon->n_weak_agreed += confirmed ? 1 : 0;
                 }
 
-                int32_t n_draft = horizon->choose_k(n_limit, params.n_min, walk.conf.data());
-                if (confirmed && n_cmp <= n_limit) {
-                    n_draft = std::max(n_draft, n_cmp);
-                }
+                // a confirmed copy is kept whole when the limits allow it
+                const int32_t n_floor = confirmed && n_cmp <= n_limit && n_cmp >= params.n_min ? n_cmp : 0;
+                const int32_t n_draft = horizon->choose_k(n_limit, params.n_min, n_floor, walk.conf.data());
                 result.resize(n_draft);
                 walk.n_ver = n_draft;
                 if (confirmed && n_draft == n_walk && weak.size() > result.size()) {
@@ -2340,7 +2364,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             }
         }
 
-        if (horizon != nullptr && n_drafting == 1) {
+        if (timed && n_drafting == 1) {
             horizon->observe_draft((float) (ggml_time_us() - t_draft_beg) / 1000.0f);
         }
     }
@@ -2365,7 +2389,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     }
 
     std::string stats_extra() const override {
-        if (n_call_draft == 0) {
+        if (!prof || n_call_draft == 0) {
             return "";
         }
         const double n = (double) n_call_draft;
@@ -3573,13 +3597,15 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         }
 
         if (horizon != nullptr) {
+            // not under the minimum draft, and not under the 4 tokens that accept() needs to start a streak
+            out.resize((size_t) horizon->snap_len((int32_t) out.size(), std::max(min_draft_len, 4), streak[seq_id] >= 1 ? 0.99f : 0.90f));
+
             // cold short match: DFlash-2 drafts instead and takes this draft only if its own walk agrees
             if (streak[seq_id] == 0 && best_len < n_min + 3 && horizon->checks_weak()) {
                 horizon->weak_draft[seq_id] = std::move(out);
                 out.clear();
                 return out;
             }
-            out.resize((size_t) horizon->snap_len((int32_t) out.size(), streak[seq_id] >= 1 ? 0.99f : 0.90f));
         }
 
         last_draft_len[seq_id] = (int32_t) out.size();
@@ -4071,9 +4097,8 @@ struct common_speculative_step_clock {
     int32_t      n_accepted  = 0;
 
     common_speculative_step_clock() {
-        const char * v = std::getenv("LLAMA_SPEC_PROF");
-        prof       = v != nullptr && v[0] != '\0' && v[0] != '0';
-        prof_steps = prof && std::atoi(v) >= 2;
+        prof       = common_speculative_prof_level() >= 1;
+        prof_steps = common_speculative_prof_level() >= 2;
     }
 
     void reset() {
@@ -4776,10 +4801,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     result->horizon.weak_draft.resize(n_seq);
     result->horizon.weak_confirmed.assign(n_seq, 0);
     result->horizon.n_decode.assign(n_seq, 0);
-    for (auto & impl : result->impls) {
+    for (size_t i = 0; i < result->impls.size(); ++i) {
+        auto & impl = result->impls[i];
         impl->horizon = &result->horizon;
+        // a weak draft of the suffix matcher goes to the implementation right after it
         // a sampling DFlash-2 does not plan its width and takes no weak drafts
-        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 && !params.draft.probabilistic) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE && i + 1 < result->impls.size() &&
+                result->impls[i + 1]->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 && !params.draft.probabilistic) {
             result->horizon.has_dflash2 = true;
         }
     }
@@ -4891,7 +4919,10 @@ void common_speculative_draft(common_speculative * spec) {
 
     auto & dparams = spec->dparams;
 
-    const int64_t t_draft_beg = ggml_time_us();
+    // the step clock and the planner do nothing unless one of them is switched on
+    const bool timed = spec->clock.prof || spec->horizon.enabled || spec->horizon.sweep;
+
+    const int64_t t_draft_beg = timed ? ggml_time_us() : 0;
 
     // the drafting sequence when there is exactly one
     llama_seq_id seq_single = -1;
@@ -4916,14 +4947,14 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
-    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
-        if (dparams[seq_id].drafting) {
-            spec->horizon.weak_confirmed[seq_id] = 0;
-            spec->horizon.n_decode[seq_id]       = 0;
+    if (timed) {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            if (dparams[seq_id].drafting) {
+                spec->horizon.weak_confirmed[seq_id] = 0;
+                spec->horizon.n_decode[seq_id]       = 0;
+            }
         }
-    }
 
-    {
         int32_t width = 0;
         const float t_verify_ms = spec->clock.close(seq_single, t_draft_beg, width);
         if (t_verify_ms > 0.0f) {
@@ -4998,12 +5029,14 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
-    for (auto & weak : spec->horizon.weak_draft) {
-        weak.clear();
-    }
+    if (timed) {
+        for (auto & weak : spec->horizon.weak_draft) {
+            weak.clear();
+        }
 
-    spec->clock.start(seq_single, seq_single >= 0 ? (int32_t) dparams[seq_single].result->size() : 0,
-            t_draft_beg, ggml_time_us());
+        spec->clock.start(seq_single, seq_single >= 0 ? (int32_t) dparams[seq_single].result->size() : 0,
+                t_draft_beg, ggml_time_us());
+    }
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
