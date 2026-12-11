@@ -932,10 +932,6 @@ kernel void kernel_dsv4_hc_post_gated_norm_mul_f32_4(
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
-    if (sgitg == 0) {
-        shmem_f32[tiisg] = 0.0f;
-    }
-
     const int ih = tgpig.x; // stream 0..3
     const int it = tgpig.y; // token 0..n_tokens-1
 
@@ -950,11 +946,39 @@ kernel void kernel_dsv4_hc_post_gated_norm_mul_f32_4(
 
     const int ne0_4 = args.n_embd / 4;
 
+    if (ne0_4 == 512 && ntg.x == 128) {
+        float4 out[4];
+        float sumf = 0.0f;
+        FOR_UNROLL (int k = 0; k < 4; ++k) {
+            const int idx = (int) tpitg.x + k * 128;
+            out[k] = fma(x_ptr[idx], float4(pw), r_ptr[idx]);
+            h_ptr[idx] = out[k];
+            sumf += dot(out[k], out[k]);
+        }
+        sumf = simd_sum(sumf);
+        if (tiisg == 0) {
+            shmem_f32[sgitg] = sumf;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float tot = (shmem_f32[0] + shmem_f32[1]) + (shmem_f32[2] + shmem_f32[3]);
+        const float scale = 1.0f / sqrt(tot * (1.0f / 2048.0f) + args.eps);
+        FOR_UNROLL (int k = 0; k < 4; ++k) {
+            const int idx = (int) tpitg.x + k * 128;
+            n_ptr[idx] = (out[k] * scale) * w_ptr[idx];
+        }
+        return;
+    }
+
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
     if (ne0_4 <= (int) ntg.x) {
         float4 out = float4(0.0f);
         float sumf = 0.0f;
         if ((int) tpitg.x < ne0_4) {
-            out = x_ptr[tpitg.x] * pw + r_ptr[tpitg.x];
+            out = fma(x_ptr[tpitg.x], float4(pw), r_ptr[tpitg.x]);
             h_ptr[tpitg.x] = out;
             sumf = dot(out, out);
         }
@@ -976,7 +1000,7 @@ kernel void kernel_dsv4_hc_post_gated_norm_mul_f32_4(
     } else {
         float sumf = 0.0f;
         for (int i0 = tpitg.x; i0 < ne0_4; i0 += ntg.x) {
-            const float4 out = x_ptr[i0] * pw + r_ptr[i0];
+            const float4 out = fma(x_ptr[i0], float4(pw), r_ptr[i0]);
             h_ptr[i0] = out;
             sumf += dot(out, out);
         }

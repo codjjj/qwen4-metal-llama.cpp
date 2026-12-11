@@ -2347,6 +2347,121 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // Optional zero-disk 100%-lossless load-time Q5_K HC plane repack into 4-row-tiled SoA planes (LLAMA_REPACK_HC_Q5K=1).
+    // Preserves every bit of dm/scales/qh/qs verbatim (exact same byte size, zero extra disk, rel_l2 ~ 1e-7):
+    //   - hc_*_up          [256, 4*n_embd]: stream-interleaved [c, ih=0..3] tile4_q5_K (704 B contiguous per channel)
+    //   - hc_*_down_inject [K,   N]:        4-row-tiled [N/4, K/256] tile4_q5_K (704 B SoA: meta[64], qh[128], qs_lo[256], qs_hi[256])
+    if (const char * env_hc = std::getenv("LLAMA_REPACK_HC_Q5K")) {
+        const int hc_mode = std::atoi(env_hc);
+        if (hc_mode > 0) {
+            const int64_t t_start = ggml_time_us();
+            struct HcRepackEntry {
+                ggml_tensor ** slot;
+                bool           is_up;
+            };
+            std::vector<HcRepackEntry> entries;
+            auto maybe_add = [&](ggml_tensor ** slot, bool is_up) {
+                ggml_tensor * t = *slot;
+                if (!t || t->type != GGML_TYPE_Q5_K || !t->buffer || !t->data) {
+                    return;
+                }
+                if (t->ne[2] != 1 || t->ne[3] != 1 || t->ne[1] % 4 != 0 || t->ne[0] % 256 != 0) {
+                    return;
+                }
+                if (is_up && t->ne[0] != 256) {
+                    return;
+                }
+                const char * bname = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
+                if (!bname || (std::strstr(bname, "MTL") == nullptr && std::strstr(bname, "Metal") == nullptr)) {
+                    return;
+                }
+                entries.push_back({ slot, is_up });
+            };
+            for (auto & layer : layers) {
+                // Mode 1 (default): repack hc_*_down_inject only (~110 MiB; big M=1..64 wins, zero pp32/pp64/pp512 up regression).
+                // Mode 2: also repack hc_*_up (~220 MiB total; decode-only workloads).
+                maybe_add(&layer.hc_attn_down_inject, false);
+                maybe_add(&layer.hc_ffn_down_inject,  false);
+                if (hc_mode >= 2) {
+                    maybe_add(&layer.hc_attn_up, true);
+                    maybe_add(&layer.hc_ffn_up,  true);
+                }
+            }
+            if (!entries.empty()) {
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type((*entries[0].slot)->buffer);
+                bool same_buft = true;
+                for (const auto & e : entries) {
+                    if (ggml_backend_buffer_get_type((*e.slot)->buffer) != buft) {
+                        same_buft = false;
+                        break;
+                    }
+                }
+                if (same_buft) {
+                    ggml_init_params rp_params = { ggml_tensor_overhead() * (entries.size() + 4), nullptr, true };
+                    ggml_context_ptr rp_ctx(ggml_init(rp_params));
+                    std::vector<ggml_tensor *> new_tensors;
+                    new_tensors.reserve(entries.size());
+                    for (const auto & e : entries) {
+                        ggml_tensor * src = *e.slot;
+                        ggml_tensor * nt = ggml_new_tensor_2d(rp_ctx.get(), GGML_TYPE_Q5_K, src->ne[0], src->ne[1]);
+                        char new_name[GGML_MAX_NAME];
+                        const char * sfx = e.is_up ? ".q5kp4_up" : ".q5kp4_dn";
+                        const size_t max_base = GGML_MAX_NAME - 1 - std::strlen(sfx);
+                        std::snprintf(new_name, sizeof(new_name), "%.*s%s", (int) max_base, src->name, sfx);
+                        ggml_set_name(nt, new_name);
+                        new_tensors.push_back(nt);
+                    }
+                    ggml_backend_buffer_ptr rp_buf(ggml_backend_alloc_ctx_tensors_from_buft(rp_ctx.get(), buft));
+                    if (rp_buf) {
+                        constexpr size_t BLK = 176; // sizeof(block_q5_K)
+                        constexpr size_t T4  = 704; // 4 * BLK
+                        size_t total_bytes = 0;
+                        std::vector<uint8_t> src_raw, dst_raw;
+                        for (size_t i = 0; i < entries.size(); ++i) {
+                            ggml_tensor * src = *entries[i].slot;
+                            ggml_tensor * dst = new_tensors[i];
+                            const int64_t nb     = src->ne[0] / 256;
+                            const int64_t n_rows = src->ne[1];
+                            const int64_t n_tile = n_rows / 4;
+                            const size_t  nbytes = ggml_nbytes(src);
+                            const size_t  row_b  = (size_t) nb * BLK;
+                            total_bytes += nbytes;
+
+                            src_raw.resize(nbytes);
+                            dst_raw.resize(nbytes);
+                            ggml_backend_tensor_get(src, src_raw.data(), 0, nbytes);
+
+                            const uint8_t * sp = src_raw.data();
+                            uint8_t       * dp = dst_raw.data();
+                            for (int64_t t = 0; t < n_tile; ++t) {
+                                for (int64_t ib = 0; ib < nb; ++ib) {
+                                    uint8_t * tile = dp + (size_t) (t * nb + ib) * T4;
+                                    for (int64_t r = 0; r < 4; ++r) {
+                                        const int64_t src_row = entries[i].is_up ? (r * n_tile + t) : (4 * t + r);
+                                        const uint8_t * blk = sp + (size_t) src_row * row_b + (size_t) ib * BLK;
+                                        std::memcpy(tile +   0 + r * 16, blk +   0, 16); // dm + scales[12]
+                                        std::memcpy(tile +  64 + r * 32, blk +  16, 32); // qh[32]
+                                        std::memcpy(tile + 192 + r * 64, blk +  48, 64); // qs[0..63]
+                                        std::memcpy(tile + 448 + r * 64, blk + 112, 64); // qs[64..127]
+                                    }
+                                }
+                            }
+                            ggml_backend_tensor_set(dst, dst_raw.data(), 0, nbytes);
+                            *entries[i].slot = dst;
+                        }
+                        std::vector<ggml_backend_buffer_ptr> bufs;
+                        bufs.push_back(std::move(rp_buf));
+                        pimpl->ctxs_bufs.emplace_back(std::move(rp_ctx), std::move(bufs));
+                        LLAMA_LOG_INFO("%s: repacked %zu Q5_K HC tensors into tile4 SoA planes (%.1f MiB, 0 B growth) in %.3f s\n",
+                                __func__, entries.size(),
+                                (double) total_bytes / (1024.0 * 1024.0),
+                                (ggml_time_us() - t_start) / 1e6);
+                    }
+                }
+            }
+        }
+    }
+
     return true;
 }
 
