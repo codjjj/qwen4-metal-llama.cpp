@@ -2365,10 +2365,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 if (!t || t->type != GGML_TYPE_Q5_K || !t->buffer || !t->data) {
                     return;
                 }
-                if (t->ne[2] != 1 || t->ne[3] != 1 || t->ne[1] % 4 != 0 || t->ne[0] % 256 != 0) {
+                if (t->ne[2] != 1 || t->ne[3] != 1 || t->ne[1] % 4 != 0 || t->ne[0] % 256 != 0 ||
+                    ggml_is_transposed(t) || t->nb[0] != ggml_type_size(GGML_TYPE_Q5_K)) {
                     return;
                 }
-                if (is_up && t->ne[0] != 256) {
+                if (is_up && (hparams.dsv4_hc_mult != 4 || t->ne[0] != 256 || t->ne[1] != 4 * (int64_t) hparams.n_embd)) {
                     return;
                 }
                 const char * bname = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
@@ -2452,9 +2453,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         std::vector<ggml_backend_buffer_ptr> bufs;
                         bufs.push_back(std::move(rp_buf));
                         pimpl->ctxs_bufs.emplace_back(std::move(rp_ctx), std::move(bufs));
-                        LLAMA_LOG_INFO("%s: repacked %zu Q5_K HC tensors into tile4 SoA planes (%.1f MiB, 0 B growth) in %.3f s\n",
+                        LLAMA_LOG_INFO("%s: repacked %zu Q5_K HC tensors into tile4 SoA planes (+%.1f MiB Metal RAM, 0 B disk, mode=%d) in %.3f s\n",
                                 __func__, entries.size(),
                                 (double) total_bytes / (1024.0 * 1024.0),
+                                hc_mode,
                                 (ggml_time_us() - t_start) / 1e6);
                     }
                 }

@@ -795,7 +795,7 @@ template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt2_rt2")]] kernel mul_mv_mma_t
 template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q4_K_f32<4, 2>;
 
 // Extract half2 ((q6 - 32)/64) * sc for step s in 0..3 using Apple7 nibble6_operand (0x3C00 - 1.5h);
-// eliminates 1024+32 subtract AND improves FP16 precision by 64x (callers scale dc by 64.0f).
+// eliminates 1024+32 subtract (w * sc in FP16 still rounds to ~1.5e-4, matching baseline; callers scale dc by 64.0f).
 inline half2 mul_mv_mma_q6_K_frag_s(ushort4 ql, ushort4 qh_s, half sc, short s, short hh) {
     const ushort2 lw = (s < 2) ? ql.xy   : ql.zw;
     const ushort2 hw = (s < 2) ? qh_s.xy : qh_s.zw;
