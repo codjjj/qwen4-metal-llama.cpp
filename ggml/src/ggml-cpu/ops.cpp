@@ -12436,14 +12436,106 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+static void ggml_compute_forward_internal_dflash2_conv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    const int64_t hidden_size = hidden->ne[0];
+    const int64_t n_tokens    = hidden->ne[1];
+    const int64_t block_size  = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t kernel_size = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const int64_t group_size  = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
+    const int64_t side        = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 3);
+    const int64_t n_groups    = hidden_size / group_size;
+
+    const int64_t total = hidden_size * n_tokens;
+    const int64_t i0    = total * params->ith / params->nth;
+    const int64_t i1    = total * (params->ith + 1) / params->nth;
+
+    for (int64_t idx = i0; idx < i1; ++idx) {
+        const int64_t tok    = idx / hidden_size;
+        const int64_t c      = idx % hidden_size;
+        const int64_t pos    = tok % block_size;
+        const int64_t g      = c / group_size;
+        const int64_t n_taps = std::min(kernel_size, pos + 1);
+
+        const float * dyn_tok = (const float *)((const char *)dynamic->data + tok * dynamic->nb[1])
+                              + side * (kernel_size * n_groups);
+        const char  * base_side = (const char *)base->data + side * base->nb[2];
+
+        float acc = 0.0f;
+        for (int64_t tap = 0; tap < n_taps; ++tap) {
+            const float dc = dyn_tok[tap * n_groups + g];
+            const float bv = ((const float *)(base_side + tap * base->nb[1]))[c];
+            const float hv = ((const float *)((const char *)hidden->data + (tok - tap) * hidden->nb[1]))[c];
+            acc += (bv + dc) * hv;
+        }
+        ((float *)((char *)dst->data + tok * dst->nb[1]))[c] = acc;
+    }
+}
+
+static void ggml_compute_forward_internal_mul_mv_gather(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * src2 = dst->src[2];
+
+    const int64_t ne00  = src0->ne[0];
+    const int64_t ne01  = src0->ne[1];
+    const int64_t n_tok = src1->ne[1];
+    const int64_t k_len = src2->ne[0];
+
+    const ggml_to_float_t to_float = ggml_get_type_traits(src0->type)->to_float;
+    std::vector<float> row_buf(src0->type == GGML_TYPE_F32 ? 0 : (size_t)ne00);
+
+    const int64_t total = k_len * n_tok;
+    const int64_t i0    = total * params->ith / params->nth;
+    const int64_t i1    = total * (params->ith + 1) / params->nth;
+
+    for (int64_t idx = i0; idx < i1; ++idx) {
+        const int64_t tok = idx / k_len;
+        const int64_t k   = idx % k_len;
+        const int32_t row_id = ((const int32_t *)((const char *)src2->data + tok * src2->nb[1]))[k];
+        float * out_row = (float *)((char *)dst->data + tok * dst->nb[1]);
+
+        if (row_id < 0 || row_id >= ne01) {
+            out_row[k] = 0.0f;
+            continue;
+        }
+
+        const char  * w_ptr = (const char *)src0->data + (size_t)row_id * src0->nb[1];
+        const float * x_ptr = (const float *)((const char *)src1->data + tok * src1->nb[1]);
+        const float * w_f32 = nullptr;
+        if (src0->type == GGML_TYPE_F32) {
+            w_f32 = (const float *)w_ptr;
+        } else {
+            GGML_ASSERT(to_float != nullptr);
+            to_float(w_ptr, row_buf.data(), ne00);
+            w_f32 = row_buf.data();
+        }
+
+        double acc = 0.0;
+        for (int64_t i = 0; i < ne00; ++i) {
+            acc += (double)w_f32[i] * (double)x_ptr[i];
+        }
+        out_row[k] = (float)acc;
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
-    { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
-    { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_saxpy",         ggml_compute_forward_internal_saxpy         },
+    { "ggml_internal_top_k_rows",    ggml_compute_forward_top_k_rows             },
+    { "ggml_internal_dflash2_conv",  ggml_compute_forward_internal_dflash2_conv  },
+    { "ggml_internal_mul_mv_gather", ggml_compute_forward_internal_mul_mv_gather },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

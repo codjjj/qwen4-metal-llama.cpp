@@ -3167,3 +3167,59 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_count_equal(ggml
 
     return res;
 }
+
+// lmhead / dflash2 custom & fast-path pipelines
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dflash2_conv(ggml_metal_library_t lib, bool vec4) {
+    const char * base = vec4 ? "kernel_dflash2_conv_f32_4" : "kernel_dflash2_conv_f32";
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+    }
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_gather(ggml_metal_library_t lib, enum ggml_type tsrc0) {
+    char base[256];
+    snprintf(base, sizeof(base), "kernel_mul_mv_gather_%s_f32", ggml_type_name(tsrc0));
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+    }
+    res.nsg = 4;
+    res.nr0 = (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q6_K) ? 2 : 4;
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lmhead_q1_0_lut(
+        ggml_metal_library_t lib, int batch_kind, int ne12, int r2, int r3) {
+    char base[256];
+    char name[256];
+    snprintf(base, sizeof(base), "kernel_lmhead_q1_0_lut%d_f32", batch_kind);
+    snprintf(name, sizeof(name), "%s_ne12=%d_r2=%d_r3=%d", base, ne12, r2, r3);
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int16(cv, (int16_t)4,    FC_LMHEAD + 0);
+        ggml_metal_cv_set_int16(cv, (int16_t)ne12, FC_LMHEAD + 1);
+        ggml_metal_cv_set_int16(cv, (int16_t)r2,   FC_LMHEAD + 2);
+        ggml_metal_cv_set_int16(cv, (int16_t)r3,   FC_LMHEAD + 3);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+    res.nr0  = (batch_kind == 8) ? 64 : 128;
+    res.nr1  = batch_kind;
+    res.smem = 8192;
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lmhead_top_k_stage(
+        ggml_metal_library_t lib, const char * stage) {
+    char base[256];
+    snprintf(base, sizeof(base), "kernel_lmhead_top_k_%s", stage);
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+    }
+    return res;
+}

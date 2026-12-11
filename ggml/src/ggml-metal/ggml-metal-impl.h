@@ -139,6 +139,7 @@
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
+#define FC_LMHEAD                      2600
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1580,5 +1581,46 @@ typedef struct {
 typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
+
+typedef struct {
+    int32_t  hidden_size;
+    int32_t  n_tokens;
+    int32_t  block_size;
+    int32_t  kernel_size;
+    int32_t  group_size;
+    int32_t  n_groups;
+    int32_t  side;
+    uint64_t nb_h1;
+    uint64_t nb_d1;
+    uint64_t nb_b1;
+    uint64_t nb_b2;
+    uint64_t nb_o1;
+} ggml_metal_kargs_dflash2_conv;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    uint64_t nb01;
+    int32_t  ne11;
+    uint64_t nb11;
+    int32_t  ne20;
+    uint64_t nb21;
+    uint64_t nb1;
+} ggml_metal_kargs_mul_mv_gather;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  top_k;
+    int32_t  n_part;
+    int32_t  shift;
+    int32_t  nbins;
+    uint32_t hi_mask;
+} ggml_metal_kargs_top_k_par;
 
 #endif // GGML_METAL_IMPL

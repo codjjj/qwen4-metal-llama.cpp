@@ -191,6 +191,12 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_opt_step_
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_memset            (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_count_equal       (ggml_metal_library_t lib, const struct ggml_tensor * op);
 
+// lmhead / dflash2 custom & fast-path pipelines
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dflash2_conv      (ggml_metal_library_t lib, bool vec4);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_gather     (ggml_metal_library_t lib, enum ggml_type tsrc0);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lmhead_q1_0_lut   (ggml_metal_library_t lib, int batch_kind, int ne12, int r2, int r3);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lmhead_top_k_stage(ggml_metal_library_t lib, const char * stage);
+
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_pad(
         ggml_metal_library_t lib,
         const struct ggml_tensor * op,

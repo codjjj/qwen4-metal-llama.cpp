@@ -1927,7 +1927,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
     static const int64_t shortlist_max_t = []() -> int64_t {
         const char * v = std::getenv("LLAMA_OUTPUT_SHORTLIST_MAX_T");
-        return (v != nullptr && v[0] != '\0') ? std::max<int64_t>(1, std::atoll(v)) : 1;
+        return (v != nullptr && v[0] != '\0') ? std::max<int64_t>(1, std::atoll(v)) : 8;
     }();
     static const bool shortlist_draft_only = []() -> bool {
         const char * v = std::getenv("LLAMA_OUTPUT_SHORTLIST_DRAFT_ONLY");
@@ -1949,9 +1949,24 @@ ggml_tensor * llm_graph_context::build_lora_mm(
             const int64_t n_vocab = w->ne[1];
             ggml_tensor * approx = ggml_mul_mat(ctx0, shortlist_model->output_q1_0, cur_mm);
             ggml_tensor * top_idx = ggml_top_k(ctx0, approx, (int) k);
-            ggml_tensor * out_3d = ggml_view_3d(ctx0, w, w->ne[0], 1, n_vocab, w->nb[1], w->nb[1], 0);
-            ggml_tensor * cur_3d = ggml_reshape_3d(ctx0, cur_mm, cur_mm->ne[0], 1, n_tok);
-            ggml_tensor * sub_logits_3d = ggml_mul_mat_id(ctx0, out_3d, cur_3d, top_idx);
+            const bool use_gather =
+                (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K ||
+                 w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q8_0) &&
+                (cur_mm->type == GGML_TYPE_F32) &&
+                (w->ne[0] % ggml_blck_size(w->type) == 0);
+            ggml_tensor * sub_logits_3d = nullptr;
+            if (use_gather) {
+                ggml_tensor * gather_args[3] = { w, cur_mm, top_idx };
+                ggml_tensor * sub_logits_2d = ggml_custom_4d(ctx0, GGML_TYPE_F32,
+                        k, n_tok, 1, 1,
+                        gather_args, 3, nullptr, GGML_N_TASKS_MAX,
+                        const_cast<char *>("ggml_internal_mul_mv_gather"));
+                sub_logits_3d = ggml_reshape_3d(ctx0, sub_logits_2d, 1, k, n_tok);
+            } else {
+                ggml_tensor * out_3d = ggml_view_3d(ctx0, w, w->ne[0], 1, n_vocab, w->nb[1], w->nb[1], 0);
+                ggml_tensor * cur_3d = ggml_reshape_3d(ctx0, cur_mm, cur_mm->ne[0], 1, n_tok);
+                sub_logits_3d = ggml_mul_mat_id(ctx0, out_3d, cur_3d, top_idx);
+            }
             ggml_tensor * base_3d = ggml_reshape_3d(ctx0, approx, 1, n_vocab, n_tok);
             ggml_tensor * full_3d = ggml_set_rows(ctx0, base_3d, sub_logits_3d, top_idx);
             ggml_tensor * res = ggml_reshape_2d(ctx0, full_3d, n_vocab, n_tok);

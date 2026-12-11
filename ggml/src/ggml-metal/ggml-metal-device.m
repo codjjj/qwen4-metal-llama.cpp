@@ -151,7 +151,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(UPSCALE,         upscale)        \
     X(ARGSORT,         argsort)        \
     X(POOL,            pool)           \
-    X(MISC,            misc)
+    X(MISC,            misc)           \
+    X(LMHEAD,          lmhead)
 
 enum ggml_metal_lib_kind {
 #define X(e, s) GGML_METAL_LIB_##e,
@@ -2107,6 +2108,42 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
             return has_simdgroup_reduction;
+        case GGML_OP_CUSTOM: {
+            const char * id = ggml_internal_op_id(op);
+            if (id == NULL) {
+                return false;
+            }
+            if (strcmp(id, "ggml_internal_dflash2_conv") == 0) {
+                return op->type == GGML_TYPE_F32 &&
+                    op->src[0] != NULL && op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) &&
+                    op->src[1] != NULL && op->src[1]->type == GGML_TYPE_F32 && op->src[1]->nb[0] == sizeof(float) &&
+                    op->src[2] != NULL && op->src[2]->type == GGML_TYPE_F32 && op->src[2]->nb[0] == sizeof(float);
+            }
+            if (strcmp(id, "ggml_internal_mul_mv_gather") == 0) {
+                if (!has_simdgroup_reduction || op->type != GGML_TYPE_F32 ||
+                    op->src[0] == NULL || op->src[1] == NULL || op->src[2] == NULL) {
+                    return false;
+                }
+                if (op->src[1]->type != GGML_TYPE_F32 || op->src[1]->nb[0] != sizeof(float) ||
+                    op->src[2]->type != GGML_TYPE_I32 || op->src[2]->nb[0] != sizeof(int32_t) ||
+                    op->src[0]->nb[0] != ggml_type_size(op->src[0]->type) ||
+                    op->ne[2] != 1 || op->ne[3] != 1 ||
+                    ggml_is_transposed(op->src[0]) || ggml_is_transposed(op->src[1]) || ggml_is_transposed(op->src[2])) {
+                    return false;
+                }
+                const int64_t ne00 = op->src[0]->ne[0];
+                switch (op->src[0]->type) {
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q6_K:
+                    case GGML_TYPE_Q4_0:
+                    case GGML_TYPE_Q8_0:
+                        return ne00 % ggml_blck_size(op->src[0]->type) == 0;
+                    default:
+                        return false;
+                }
+            }
+            return false;
+        }
         default:
             return false;
     }
