@@ -1670,7 +1670,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     int32_t adapt_n_min = 3;
 
     // opt-in offline lattice tracer (LLAMA_DFLASH2_TRACE=<jsonl_path>)
+    // LLAMA_DFLASH2_TRACE_ONLY=1 returns no draft, so every position gets a lattice
     std::string trace_path;
+    bool        trace_only = false;
     struct trace_entry {
         int32_t pos0  = 0;
         int32_t n_pos = 0;
@@ -1695,6 +1697,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
         if (const char * v = std::getenv("LLAMA_DFLASH2_TRACE"); v != nullptr && v[0] != '\0') {
             trace_path = v;
+        }
+        if (const char * v = std::getenv("LLAMA_DFLASH2_TRACE_ONLY"); v != nullptr && v[0] != '\0' && v[0] != '0') {
+            trace_only = !trace_path.empty();
         }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
@@ -1855,6 +1860,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                     trace_pending.push_back(std::move(te));
                 }
+            }
+
+            if (trace_only) {
+                continue;
             }
 
             int32_t predecessor = 0;
