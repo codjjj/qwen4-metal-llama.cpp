@@ -94,6 +94,11 @@ struct ggml_metal {
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
 
+    // adaptive command buffer chunking config (env: GGML_METAL_N_NODES_CHUNK, GGML_METAL_ADAPTIVE_CBS, GGML_METAL_ADAPTIVE_HEAD)
+    int n_nodes_chunk;
+    int adaptive_cbs;
+    int adaptive_head;
+
     // optional per-CB attribution trace (env: GGML_METAL_CB_TRACE=1|2)
     int                  cb_trace;
     int                  cb_trace_calls;
@@ -205,6 +210,21 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         }
 
         res->has_error = false;
+
+        {
+            const char * val = getenv("GGML_METAL_N_NODES_CHUNK");
+            res->n_nodes_chunk = (val && val[0]) ? MAX(0, atoi(val)) : 0;
+        }
+        {
+            const char * val = getenv("GGML_METAL_ADAPTIVE_CBS");
+            int n = (val && val[0]) ? atoi(val) : 4;
+            res->adaptive_cbs = MAX(1, MIN(n, 16));
+        }
+        {
+            const char * val = getenv("GGML_METAL_ADAPTIVE_HEAD");
+            int h = (val && val[0]) ? atoi(val) : 256;
+            res->adaptive_head = MAX(32, MIN(h, 1024));
+        }
 
         {
             const char * val = getenv("GGML_METAL_CB_TRACE");
@@ -1248,24 +1268,6 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     @autoreleasepool {
         ctx->gf = gf;
 
-        // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
-        // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
-        // into and the encoders fuse the same nodes as with a single command buffer
-        {
-            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
-            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
-
-            int i = 0;
-            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
-                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
-                while (i < target) {
-                    i += ggml_metal_fusion_max(gf, i);
-                }
-                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
-            }
-            ctx->cb_start[n_cb] = gf->n_nodes;
-        }
-
         if (ctx->capture_compute >= 0) {
             ctx->capture_compute--;
         }
@@ -1311,11 +1313,16 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // short-hand
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
-        // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
-        // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
-        // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
+        // with one command buffer thread (the default), encode the graph in geometrically ramped chunks and commit each
+        // chunk as soon as it is encoded: a small head CB (256 nodes) gets the GPU started immediately, followed by
+        // geometrically larger CBs (x4 ramp: 256, 1024, rest -> 3 CBs for Qwen4 5611-6980 nodes, 1 CB for <= 512 nodes)
+        // so CPU encoding stays strictly ahead of GPU execution while eliminating ~19-25 inter-CB bubbles and redundant
+        // ggml_metal_op_init work. opt out via GGML_METAL_N_NODES_CHUNK.
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-            const int n_nodes_chunk = 256;
+            const int fixed_chunk = ctx->n_nodes_chunk;
+            const int max_cbs     = (fixed_chunk > 0 || gf->n_nodes <= 512) ? 1 : ctx->adaptive_cbs;
+            int       chunk_sz    = ctx->adaptive_head;
+
             const bool do_trace = __builtin_expect(ctx->cb_trace > 0, 0);
             if (do_trace) {
                 ctx->cb_trace_enter_s = ggml_metal_now_sec();
@@ -1324,14 +1331,33 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ctx->cb_trace_rd_cb   = nil;
             }
 
-            for (int i0 = 0; i0 < gf->n_nodes; ) {
+            int cb_idx = 0;
+            for (int i0 = 0; i0 < gf->n_nodes; ++cb_idx) {
                 const double t0 = do_trace ? ggml_metal_now_sec() : 0.0;
-                // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
-                int i1 = i0;
-                while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
-                    i1 += ggml_metal_fusion_max(gf, i1);
+                int i1 = gf->n_nodes;
+
+                if (fixed_chunk > 0) {
+                    if (i0 + fixed_chunk < gf->n_nodes) {
+                        const int target = i0 + fixed_chunk;
+                        i1 = i0;
+                        while (i1 < target) {
+                            i1 += ggml_metal_fusion_max(gf, i1);
+                        }
+                        i1 = MIN(i1, gf->n_nodes);
+                    }
+                } else if (cb_idx + 1 < max_cbs) {
+                    const int rem_nodes = gf->n_nodes - i0;
+                    // absorb the remaining tail into one final CB once it fits within 1.5x the current ramped chunk
+                    if (rem_nodes > chunk_sz + (chunk_sz >> 1)) {
+                        const int target = MIN(i0 + chunk_sz, gf->n_nodes);
+                        i1 = i0;
+                        while (i1 < target) {
+                            i1 += ggml_metal_fusion_max(gf, i1);
+                        }
+                        i1 = MIN(i1, gf->n_nodes);
+                        chunk_sz = MIN(chunk_sz * 4, gf->n_nodes);
+                    }
                 }
-                i1 = MIN(i1, gf->n_nodes);
 
                 id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
                 [cmd_buf retain];
@@ -1380,6 +1406,24 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             }
 
             return GGML_STATUS_SUCCESS;
+        }
+
+        // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
+        // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
+        // into and the encoders fuse the same nodes as with a single command buffer
+        {
+            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
+            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
+
+            int i = 0;
+            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
+                while (i < target) {
+                    i += ggml_metal_fusion_max(gf, i);
+                }
+                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
+            }
+            ctx->cb_start[n_cb] = gf->n_nodes;
         }
 
         // the main thread commits the first few commands immediately
