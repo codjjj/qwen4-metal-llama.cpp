@@ -3523,11 +3523,28 @@ static int64_t ggml_metal_op_mul_mat_id_max_tiles(const ggml_tensor * op) {
     return n_rows < tiles ? n_rows : tiles;
 }
 
+static int64_t ggml_metal_op_mul_mat_id_max_tiles_iq(const ggml_tensor * op) {
+    const int64_t ne02 = op->src[0]->ne[2]; // n_expert
+    const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
+    const int64_t ne21 = op->src[2]->ne[1]; // n_token
+
+    const int64_t n_rows = ne20*ne21;
+    const int64_t tiles  = (n_rows + 7)/8 + (ne02 < n_rows ? ne02 : n_rows);
+
+    return n_rows < tiles ? n_rows : tiles;
+}
+
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
     assert(op->op == GGML_OP_MUL_MAT_ID);
 
-    // row map of kernel_mul_mm_id: total tile count + one
-    // (expert, first entry, valid rows) descriptor per tile
+    // row map of kernel_mul_mm_id / hybrid IQ grouped kernel:
+    // header + one (expert, first entry, valid rows) descriptor per tile
+    const ggml_type t0 = op->src[0]->type;
+    if (t0 == GGML_TYPE_IQ2_XS || t0 == GGML_TYPE_IQ2_S || t0 == GGML_TYPE_IQ3_XXS) {
+        const int64_t max_tiles = ggml_metal_op_mul_mat_id_max_tiles_iq(op);
+        return ggml_type_size(GGML_TYPE_I32)*(3 + 3*max_tiles);
+    }
+
     const int64_t max_tiles = ggml_metal_op_mul_mat_id_max_tiles(op);
 
     return ggml_type_size(GGML_TYPE_I32)*(1 + 3*max_tiles);
@@ -3594,6 +3611,10 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         bid_dst = ggml_metal_get_buffer_id(op_dst);
     }
 
+    const bool use_iq_grp =
+        ggml_metal_op_mul_mat_id_use_iq_grp(op, props_dev->has_simdgroup_mm) &&
+        (bid_src1.offs % 16 == 0);
+
     if (!fused_swiglu && ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm)) {
         // some Metal matrix data types require aligned pointers
         // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf (Table 2.5)
@@ -3620,9 +3641,10 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                 ne21, // n_tokens
                 ne20, // n_expert_used
                 nb21,
+                0,
             };
 
-            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20);
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20, false);
 
             const size_t smem = pipeline.smem;
 
@@ -3702,6 +3724,158 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
         }
+    } else if (use_iq_grp) {
+        // Hybrid grouped expert-batched path for IQ2_XS / IQ2_S / IQ3_XXS:
+        //  1) map0 (hybrid=true) splits active experts into multi-token tiles (m>=2, NTILE=8) and singletons (m==1)
+        //  2) zero runs concurrently with map0 to zero id == -1 slots in op_dst
+        //  3) after one barrier, multi-token Register-MMA and singleton coalesced MV run concurrently on disjoint rows
+        const int64_t max_tiles = ggml_metal_op_mul_mat_id_max_tiles_iq(op);
+        const int64_t n_rows    = (int64_t) ne20 * ne21;
+
+        // Always take tpe/ids scratch from `op` (mm0), which has extra_tpe + extra_ids allocated even when fused_swiglu
+        ggml_metal_buffer_id bid_tpe = ggml_metal_get_buffer_id(op);
+        bid_tpe.offs += ggml_nbytes(op);
+
+        ggml_metal_buffer_id bid_ids = bid_tpe;
+        bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
+
+        {
+            ggml_metal_kargs_mul_mm_id_map0 args = {
+                ne10,
+                ne11,
+                nb11,
+                nb12,
+                ne21,
+                ne20,
+                nb21,
+                (int32_t) max_tiles,
+            };
+
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20, true);
+            const size_t smem = pipeline.smem;
+
+            GGML_ASSERT(ne02 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+            GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_tpe,  2);
+            ggml_metal_encoder_set_buffer  (enc, bid_ids,  3);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02, 1, 1);
+        }
+
+        {
+            ggml_metal_kargs_mul_mm_id_zero args = {
+                /*.ne0  =*/ (int32_t) op_dst->ne[0],
+                /*.nb1  =*/ op_dst->nb[1],
+                /*.nb2  =*/ op_dst->nb[2],
+                /*.nb21 =*/ nb21,
+            };
+
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_zero(lib);
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst,  2);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne20, ne21, 1, 32, 1, 1);
+        }
+
+        ggml_metal_op_concurrency_reset(ctx);
+
+        const ggml_metal_buffer_id bid_gate = ggml_metal_get_buffer_id(op_gate->src[0]);
+        const ggml_metal_buffer_id bid_up   = fused_swiglu ? ggml_metal_get_buffer_id(op_up->src[0]) : bid_gate;
+
+        // Multi-token expert tiles (m >= 2, NTILE = 8) via Register-MMA
+        if (n_rows >= 2) {
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_iq_grp(lib, op, fused_swiglu);
+
+            const int    nr0  = pipeline.nr0;
+            const int    nsg  = pipeline.nsg;
+            const size_t smem = pipeline.smem;
+            GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+
+            ggml_metal_kargs_mul_mm_id args = {
+                /*.ne00  =*/ ne00,
+                /*.ne02  =*/ ne02,
+                /*.nb01  =*/ nb01,
+                /*.nb02  =*/ nb02,
+                /*.nb03  =*/ nb03,
+                /*.ne11  =*/ ne11,
+                /*.nb10  =*/ nb10,
+                /*.nb11  =*/ nb11,
+                /*.nb12  =*/ nb12,
+                /*.nb13  =*/ nb13,
+                /*.ne20  =*/ ne20,
+                /*.ne0   =*/ (int32_t) op_dst->ne[0],
+                /*.ne1   =*/ (int32_t) op_dst->ne[1],
+                /*.r2    =*/ r2,
+                /*.r3    =*/ r3,
+            };
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_gate, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_up,   2);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1, 3);
+            ggml_metal_encoder_set_buffer  (enc, bid_tpe,  4);
+            ggml_metal_encoder_set_buffer  (enc, bid_ids,  5);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst,  6);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+            const int max_mult = (int) (max_tiles < (n_rows / 2) ? max_tiles : (n_rows / 2));
+            const int rows_tg  = nr0 * nsg;
+            ggml_metal_encoder_dispatch_threadgroups(enc, max_mult, (ne01 + rows_tg - 1)/rows_tg, 1, 32, nsg, 1);
+        }
+
+        // Singleton expert slots (m == 1) via coalesced M=1 MV (runs concurrently on disjoint rows)
+        {
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_iq_single(lib, op, fused_swiglu);
+
+            const int    nr0  = pipeline.nr0;
+            const int    nsg  = pipeline.nsg;
+            const size_t smem = pipeline.smem;
+            GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+
+            ggml_metal_kargs_mul_mv_id args = {
+                /*.nei0 =*/ ne20,
+                /*.nei1 =*/ ne21,
+                /*.nbi1 =*/ nb21,
+                /*.ne00 =*/ ne00,
+                /*.ne01 =*/ ne01,
+                /*.ne02 =*/ ne02,
+                /*.nb00 =*/ nb00,
+                /*.nb01 =*/ nb01,
+                /*.nb02 =*/ nb02,
+                /*.ne10 =*/ ne10,
+                /*.ne11 =*/ ne11,
+                /*.ne12 =*/ ne12,
+                /*.ne13 =*/ ne13,
+                /*.nb10 =*/ nb10,
+                /*.nb11 =*/ nb11,
+                /*.nb12 =*/ nb12,
+                /*.ne0  =*/ (int32_t) op_dst->ne[0],
+                /*.ne1  =*/ (int32_t) op_dst->ne[1],
+                /*.nb1  =*/ op_dst->nb[1],
+                /*.nr0  =*/ nr0,
+            };
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_gate, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_up,   2);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1, 3);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst,  4);
+            ggml_metal_encoder_set_buffer  (enc, bid_tpe,  5);
+            ggml_metal_encoder_set_buffer  (enc, bid_ids,  6);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+            const int max_sing = (int) (ne02 < n_rows ? ne02 : n_rows);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0*nsg - 1)/(nr0*nsg), 1, max_sing, 32, nsg, 1);
+        }
+
+        return fused_swiglu ? 3 : 1;
     } else if (fused_swiglu) {
         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_swiglu(lib, op);
 

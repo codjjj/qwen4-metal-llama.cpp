@@ -41,7 +41,66 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+static bool ggml_metal_mul_mm_id_map0_ne20_supported(int64_t ne20) {
+    return (ne20 >= 1 && ne20 <= 10) || ne20 == 16 || ne20 == 22;
+}
+
+bool ggml_metal_op_mul_mat_id_use_iq_grp(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+    if (!has_simdgroup_mm) {
+        return false;
+    }
+
+    const ggml_type t0 = op->src[0]->type;
+    if (t0 != GGML_TYPE_IQ2_XS && t0 != GGML_TYPE_IQ2_S && t0 != GGML_TYPE_IQ3_XXS) {
+        return false;
+    }
+
+    if (op->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32 || op->src[2]->type != GGML_TYPE_I32) {
+        return false;
+    }
+
+    if (ggml_is_transposed(op->src[0]) || ggml_is_transposed(op->src[1]) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+
+    if (op->src[0]->ne[3] != 1 || op->src[1]->ne[3] != 1) {
+        return false;
+    }
+
+    if (op->src[1]->nb[0] != sizeof(float) || (op->src[1]->nb[1] % 16) != 0 || (op->src[1]->nb[2] % 16) != 0) {
+        return false;
+    }
+
+    const int64_t ne00 = op->src[0]->ne[0];
+    const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne20 = op->src[2]->ne[0];
+    const int64_t ne21 = op->src[2]->ne[1];
+
+    if (ne00 < 256 || (ne00 % 256) != 0) {
+        return false;
+    }
+
+    if (ne02 < 1 || ne02 > 512 || !ggml_metal_mul_mm_id_map0_ne20_supported(ne20)) {
+        return false;
+    }
+
+    // map0 staging threadgroup memory: 2*ne02*u32 + ne02*ne20*u16 <= 32KB
+    const size_t map0_smem = 2 * (size_t) ne02 * sizeof(uint32_t) + (size_t) ne02 * (size_t) ne20 * sizeof(uint16_t);
+    if (map0_smem > 32768) {
+        return false;
+    }
+
+    // Hybrid NTILE=8 grouped Register-MMA + fused SwiGLU beats ungrouped mul_mv_id from ne21 >= 6
+    // and beats stock BN=32 mul_mm_id while mean tokens/expert <= 8 (above that, stock BN=32 wins
+    // on weight-load amortization while still benefiting from parallel map0).
+    return ne21 >= 6 && ne20 * ne21 <= 8 * ne02;
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+    if (ggml_metal_op_mul_mat_id_use_iq_grp(op, has_simdgroup_mm)) {
+        return false;
+    }
+
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];

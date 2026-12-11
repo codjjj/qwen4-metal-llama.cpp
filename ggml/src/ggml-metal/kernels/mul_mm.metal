@@ -7,7 +7,8 @@ constant short   FC_mul_mm_ne12         [[function_constant(FC_MUL_MM + 2)]];
 constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
-constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
+constant int32_t FC_mul_mm_id_map0_ne02   [[function_constant(FC_MUL_MM + 7)]];
+constant bool    FC_mul_mm_id_map0_hybrid [[function_constant(FC_MUL_MM + 8)]];
 
 template<
     typename S0, typename block_q, short nl,
@@ -275,7 +276,10 @@ kernel void kernel_mul_mm_id_map0(
         device        char * hids,
         threadgroup   char * shmem [[threadgroup(0)]],
         ushort tpitg[[thread_position_in_threadgroup]],
-        ushort   ntg[[threads_per_threadgroup]]) {
+        ushort   ntg[[threads_per_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  sgsz[[threads_per_simdgroup]]) {
     const short ide = tpitg; // expert id
 
     // per expert: entry count (pass 1), replaced by the base offset of the slice (pass 2)
@@ -314,66 +318,184 @@ kernel void kernel_mul_mm_id_map0(
             }
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (args.ne21 > ntg) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
-    cnt[ide] = n_all;
+    // exclusive prefix sum over the counts and parallel tile emission when ne02 is a multiple of 32
+    device uint32_t * tpe_u32 = (device uint32_t *) (htpe);
+    uint32_t ient = 0;
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgsz == 32 && (ntg & 31) == 0 && ntg <= 1024 && ntg == FC_mul_mm_id_map0_ne02) {
+        const ushort nsg = ntg >> 5;
+        // 3*nsg <= 2*ne02 for all ne02 >= 32, so sg scratch never overlaps sids
+        threadgroup uint32_t * sg_base = cnt;
+        threadgroup uint32_t * sg_a    = cnt + nsg;
+        threadgroup uint32_t * sg_b    = cnt + 2*nsg;
 
-    // exclusive prefix sum over the counts: the entries of this expert start at bas[ide] -
-    // every slice is padded by one entry for the uniform dummy store of pass 2 - and emit the
-    // entry tile descriptors of kernel_mul_mm_id: (expert, first entry, valid rows) per tile
-    if (tpitg == 0) {
-        constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
+        const uint32_t my_span = n_all + 1;
+        const uint32_t my_b    = FC_mul_mm_id_map0_hybrid ? (((n_all & 7u) == 1u) ? 1u : 0u) : 0u;
+        const uint32_t my_a    = FC_mul_mm_id_map0_hybrid ? ((n_all + 7u)/8u - my_b) : ((n_all + 31u)/32u);
 
-        uint32_t base = 0;
-        uint32_t tile = 0;
+        const uint32_t p_base = simd_prefix_exclusive_sum(my_span);
+        const uint32_t p_a    = simd_prefix_exclusive_sum(my_a);
+        const uint32_t p_b    = FC_mul_mm_id_map0_hybrid ? simd_prefix_exclusive_sum(my_b) : 0u;
 
-        device uint32_t * tpe_u32 = (device uint32_t *) (htpe);
-
-        for (int e = 0; e < FC_mul_mm_id_map0_ne02; ++e) {
-            const uint32_t n = cnt[e];
-
-            bas[e] = base;
-
-            for (uint32_t k = 0; k < n; k += NTILE) {
-                tpe_u32[1 + 3*tile    ] = e;
-                tpe_u32[1 + 3*tile + 1] = base + k;
-                tpe_u32[1 + 3*tile + 2] = n - k < NTILE ? n - k : NTILE;
-
-                tile++;
+        if (tiisg == 31) {
+            sg_base[sgitg] = p_base + my_span;
+            sg_a[sgitg]    = p_a    + my_a;
+            if (FC_mul_mm_id_map0_hybrid) {
+                sg_b[sgitg] = p_b + my_b;
             }
-
-            base += n + 1;
         }
 
-        tpe_u32[0] = tile;
-    }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0) {
+            const uint32_t bv = tiisg < nsg ? sg_base[tiisg] : 0u;
+            const uint32_t av = tiisg < nsg ? sg_a[tiisg]    : 0u;
+            const uint32_t sv = (FC_mul_mm_id_map0_hybrid && tiisg < nsg) ? sg_b[tiisg] : 0u;
+
+            const uint32_t bp = simd_prefix_exclusive_sum(bv);
+            const uint32_t ap = simd_prefix_exclusive_sum(av);
+            const uint32_t sp = FC_mul_mm_id_map0_hybrid ? simd_prefix_exclusive_sum(sv) : 0u;
+
+            if (tiisg < nsg) {
+                sg_base[tiisg] = bp;
+                sg_a[tiisg]    = ap;
+                if (FC_mul_mm_id_map0_hybrid) {
+                    sg_b[tiisg] = sp;
+                }
+            }
+            if (tiisg == nsg - 1) {
+                if (FC_mul_mm_id_map0_hybrid) {
+                    tpe_u32[0] = ap + av;
+                    tpe_u32[1] = sp + sv;
+                    tpe_u32[2] = (uint32_t) args.max_tiles;
+                } else {
+                    tpe_u32[0] = ap + av;
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        ient = p_base + sg_base[sgitg];
+        const uint32_t my_a0 = p_a + sg_a[sgitg];
+        const uint32_t my_b0 = FC_mul_mm_id_map0_hybrid ? (p_b + sg_b[sgitg]) : 0u;
+
+        if (n_all > 0) {
+            if (FC_mul_mm_id_map0_hybrid) {
+                constexpr uint32_t NTILE = 8;
+                const uint32_t max_tiles = (uint32_t) args.max_tiles;
+                uint32_t mi = my_a0;
+                for (uint32_t k = 0; k < n_all; k += NTILE) {
+                    const uint32_t rem = n_all - k;
+                    if (rem == 1) {
+                        const uint32_t slot = max_tiles - 1 - my_b0;
+                        tpe_u32[3 + 3*slot    ] = ide;
+                        tpe_u32[3 + 3*slot + 1] = ient + k;
+                        tpe_u32[3 + 3*slot + 2] = 1;
+                    } else {
+                        tpe_u32[3 + 3*mi    ] = ide;
+                        tpe_u32[3 + 3*mi + 1] = ient + k;
+                        tpe_u32[3 + 3*mi + 2] = rem < NTILE ? rem : NTILE;
+                        mi++;
+                    }
+                }
+            } else {
+                constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
+                uint32_t ti = my_a0;
+                for (uint32_t k = 0; k < n_all; k += NTILE) {
+                    tpe_u32[1 + 3*ti    ] = ide;
+                    tpe_u32[1 + 3*ti + 1] = ient + k;
+                    tpe_u32[1 + 3*ti + 2] = n_all - k < NTILE ? n_all - k : NTILE;
+                    ti++;
+                }
+            }
+        }
+    } else {
+        cnt[ide] = n_all;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tpitg == 0) {
+            if (FC_mul_mm_id_map0_hybrid) {
+                constexpr uint32_t NTILE = 8;
+                const uint32_t max_tiles = (uint32_t) args.max_tiles;
+
+                uint32_t base   = 0;
+                uint32_t n_mult = 0;
+                uint32_t n_sing = 0;
+
+                for (int e = 0; e < FC_mul_mm_id_map0_ne02; ++e) {
+                    const uint32_t n = cnt[e];
+
+                    bas[e] = base;
+
+                    for (uint32_t k = 0; k < n; k += NTILE) {
+                        const uint32_t rem = n - k;
+                        if (rem == 1) {
+                            const uint32_t slot = max_tiles - 1 - n_sing;
+                            tpe_u32[3 + 3*slot    ] = e;
+                            tpe_u32[3 + 3*slot + 1] = base + k;
+                            tpe_u32[3 + 3*slot + 2] = 1;
+                            n_sing++;
+                        } else {
+                            tpe_u32[3 + 3*n_mult    ] = e;
+                            tpe_u32[3 + 3*n_mult + 1] = base + k;
+                            tpe_u32[3 + 3*n_mult + 2] = rem < NTILE ? rem : NTILE;
+                            n_mult++;
+                        }
+                    }
+
+                    base += n + 1;
+                }
+
+                tpe_u32[0] = n_mult;
+                tpe_u32[1] = n_sing;
+                tpe_u32[2] = max_tiles;
+            } else {
+                constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
+
+                uint32_t base = 0;
+                uint32_t tile = 0;
+
+                for (int e = 0; e < FC_mul_mm_id_map0_ne02; ++e) {
+                    const uint32_t n = cnt[e];
+
+                    bas[e] = base;
+
+                    for (uint32_t k = 0; k < n; k += NTILE) {
+                        tpe_u32[1 + 3*tile    ] = e;
+                        tpe_u32[1 + 3*tile + 1] = base + k;
+                        tpe_u32[1 + 3*tile + 2] = n - k < NTILE ? n - k : NTILE;
+
+                        tile++;
+                    }
+
+                    base += n + 1;
+                }
+
+                tpe_u32[0] = tile;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        ient = bas[ide];
+    }
 
     // pass 2: write the entries of this expert into its slice of the compact list
     device int32_t * ids_i32 = (device int32_t *) (hids);
 
-    uint32_t ient = bas[ide];
-
-    for (int i21 = 0; i21 < args.ne21; i21 += ntg) { // n_tokens
-        if (i21 + tpitg < args.ne21) {
-            device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
-
-            FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
-                sids[tpitg*ne20 + i20] = src2_i32[i20];
-            }
+    if (args.ne21 <= ntg) {
+        if (n_all == 0) {
+            return;
         }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (short t = 0; t < ntg; t++) {
-            if (i21 + t >= args.ne21) {
-                break;
-            }
-
+        // sids already holds all args.ne21 tokens from pass 1
+        for (short t = 0; t < args.ne21; t++) {
             threadgroup const uint16_t * sids_t = sids + t*ne20;
 
             short first = -1;
@@ -386,24 +508,73 @@ kernel void kernel_mul_mm_id_map0(
                 n_ents += hit;
             }
 
-            // one store per token for every thread, regardless of the match - conditional
-            // stores of the divergent lanes are very slow - the dummy value of the tokens
-            // without a match lands on the padding slot of this slice and is never read
-            ids_i32[ient] = first >= 0 ? (i21 + t)*ne20 + first : 0;
+            if (n_ents > 0) {
+                ids_i32[ient] = t*ne20 + first;
 
-            if (n_ents > 1) {
-                // duplicate ids: the remaining matches of this token
-                short j = 1;
+                if (n_ents > 1) {
+                    short j = 1;
 
-                FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
-                    if (sids_t[i20] == ide && i20 != first) {
-                        ids_i32[ient + j] = (i21 + t)*ne20 + i20;
-                        j += 1;
+                    FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+                        if (sids_t[i20] == ide && i20 != first) {
+                            ids_i32[ient + j] = t*ne20 + i20;
+                            j += 1;
+                        }
                     }
                 }
-            }
 
-            ient += n_ents;
+                ient += n_ents;
+            }
+        }
+        return;
+    }
+
+    for (int i21 = 0; i21 < args.ne21; i21 += ntg) { // n_tokens
+        if (i21 + tpitg < args.ne21) {
+            device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
+
+            FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+                const int32_t id = src2_i32[i20];
+                sids[tpitg*ne20 + i20] = id == -1 ? 0xFFFF : (uint16_t) id;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (n_all > 0) {
+            for (short t = 0; t < ntg; t++) {
+                if (i21 + t >= args.ne21) {
+                    break;
+                }
+
+                threadgroup const uint16_t * sids_t = sids + t*ne20;
+
+                short first = -1;
+                short n_ents = 0;
+
+                FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+                    const short hit = sids_t[i20] == ide;
+
+                    first = hit && first < 0 ? i20 : first;
+                    n_ents += hit;
+                }
+
+                if (n_ents > 0) {
+                    ids_i32[ient] = (i21 + t)*ne20 + first;
+
+                    if (n_ents > 1) {
+                        short j = 1;
+
+                        FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+                            if (sids_t[i20] == ide && i20 != first) {
+                                ids_i32[ient + j] = (i21 + t)*ne20 + i20;
+                                j += 1;
+                            }
+                        }
+                    }
+
+                    ient += n_ents;
+                }
+            }
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -960,3 +1131,305 @@ template [[host_name("kernel_mul_mm_id_iq1_m_f16")]]   kernel mul_mm_id kernel_m
 template [[host_name("kernel_mul_mm_id_iq4_nl_f16")]]  kernel mul_mm_id kernel_mul_mm_id<half, half, block_iq4_nl,  2,     dequantize_iq4_nl,  float, half>;
 template [[host_name("kernel_mul_mm_id_iq4_xs_f16")]]  kernel mul_mm_id kernel_mul_mm_id<half, half, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, half>;
 template [[host_name("kernel_mul_mm_id_tq2_0_f16")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, half>;
+
+// ============================================================================
+// Grouped Expert-Batched Register-MMA MUL_MAT_ID for IQ2_XS / IQ2_S / IQ3_XXS
+// (exact-int FP16 weights x exact FP32 activations -> FP32 acc, deferred xb->d,
+//  threadgroup LUT, zero sa/sb barriers, optional fused gate+up+SwiGLU)
+// ============================================================================
+
+inline short iq_grp_mma_fm(ushort l) { return ((l/4) & 4) + ((l/2) % 4); }
+inline short iq_grp_mma_fn(ushort l) { return ((l/4) & 2)*2 + (l % 2)*2; }
+
+struct iq_grp_meta {
+    half     sc;
+    uint16_t idx0;
+    uint16_t idx1;
+    uint16_t idx2; // IQ3_XXS only
+    uint16_t idx3; // IQ3_XXS only
+    uint8_t  sg0;
+    uint8_t  sg1;
+};
+
+template<int IQ_KIND, bool H4_LUT>
+inline void iq_grp_load_lut(threadgroup char * shmem, ushort tiitg, ushort nth) {
+    if (IQ_KIND == 0) {
+        if (H4_LUT) {
+            threadgroup half4 * slut = (threadgroup half4 *) shmem;
+            for (int i = tiitg; i < 512; i += nth) {
+                const uint64_t g = iq2xs_grid[i];
+                slut[2*i + 0] = half4(as_type<uchar4>((uint32_t) g));
+                slut[2*i + 1] = half4(as_type<uchar4>((uint32_t)(g >> 32)));
+            }
+        } else {
+            threadgroup uint64_t * s = (threadgroup uint64_t *) shmem;
+            for (int i = tiitg; i < 512; i += nth) {
+                s[i] = iq2xs_grid[i];
+            }
+        }
+    } else if (IQ_KIND == 1) {
+        threadgroup half4 * slut = (threadgroup half4 *) shmem;
+        for (int i = tiitg; i < 256; i += nth) {
+            slut[i] = half4(as_type<uchar4>(iq3xxs_grid[i]));
+        }
+    } else {
+        if (H4_LUT) {
+            threadgroup half4 * slut = (threadgroup half4 *) shmem;
+            for (int i = tiitg; i < 1024; i += nth) {
+                const uint64_t g = iq2s_grid[i];
+                slut[2*i + 0] = half4(as_type<uchar4>((uint32_t) g));
+                slut[2*i + 1] = half4(as_type<uchar4>((uint32_t)(g >> 32)));
+            }
+        } else {
+            threadgroup uint64_t * s = (threadgroup uint64_t *) shmem;
+            for (int i = tiitg; i < 1024; i += nth) {
+                s[i] = iq2s_grid[i];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template<int IQ_KIND>
+inline iq_grp_meta iq_grp_load_meta(device const char * blk_ptr, short il) {
+    iq_grp_meta m;
+    const short ib32 = il >> 1;
+    const short h    = il & 1;
+    if (IQ_KIND == 0) {
+        device const block_iq2_xs * xb = (device const block_iq2_xs *) blk_ptr;
+        m.sc = (half)(1 + 2 * (int)((xb->scales[ib32] >> (4*h)) & 0xFu));
+        const uint q0   = xb->qs[2*il + 0];
+        const uint q1   = xb->qs[2*il + 1];
+        const uint s7_0 = q0 >> 9;
+        const uint s7_1 = q1 >> 9;
+        m.idx0 = (uint16_t)(q0 & 511u);
+        m.idx1 = (uint16_t)(q1 & 511u);
+        m.idx2 = 0;
+        m.idx3 = 0;
+        m.sg0  = (uint8_t)(s7_0 | ((popcount(s7_0) & 1u) << 7));
+        m.sg1  = (uint8_t)(s7_1 | ((popcount(s7_1) & 1u) << 7));
+    } else if (IQ_KIND == 1) {
+        device const block_iq3_xxs * xb = (device const block_iq3_xxs *) blk_ptr;
+        device const uint16_t * gas = (device const uint16_t *)(xb->qs + QK_K/4) + 2*ib32;
+        const uint32_t aux32 = (uint32_t) gas[0] | ((uint32_t) gas[1] << 16);
+        m.sc = (half)(1 + 2 * (int)(aux32 >> 28));
+        const uint s7_0 = (aux32 >> (14*h    )) & 127u;
+        const uint s7_1 = (aux32 >> (14*h + 7)) & 127u;
+        m.sg0 = (uint8_t)(s7_0 | ((popcount(s7_0) & 1u) << 7));
+        m.sg1 = (uint8_t)(s7_1 | ((popcount(s7_1) & 1u) << 7));
+        device const uint16_t * q16 = (device const uint16_t *) xb->qs + 2*il;
+        const uint16_t qa = q16[0];
+        const uint16_t qb = q16[1];
+        m.idx0 = qa & 0xFFu;
+        m.idx2 = qa >> 8;
+        m.idx1 = qb & 0xFFu;
+        m.idx3 = qb >> 8;
+    } else {
+        device const block_iq2_s * xb = (device const block_iq2_s *) blk_ptr;
+        m.sc = (half)(1 + 2 * (int)((xb->scales[ib32] >> (4*h)) & 0xFu));
+        const uint16_t qs2 = ((device const uint16_t *) xb->qs)[il];
+        const uint16_t sg2 = ((device const uint16_t *)(xb->qs + QK_K/8))[il];
+        const uint qh_nib  = xb->qh[ib32] >> (4*h);
+        m.idx0 = (uint16_t)((qs2 & 0xFFu) | ((qh_nib << 8) & 0x300u));
+        m.idx1 = (uint16_t)((qs2 >> 8)    | ((qh_nib << 6) & 0x300u));
+        m.idx2 = 0;
+        m.idx3 = 0;
+        m.sg0  = (uint8_t)(sg2 & 0xFFu);
+        m.sg1  = (uint8_t)(sg2 >> 8);
+    }
+    return m;
+}
+
+template<int IQ_KIND, bool H4_LUT>
+inline void iq_grp_deq_part(
+        thread const iq_grp_meta & m,
+        short part,
+        threadgroup const char * shmem,
+        thread half4 & w0,
+        thread half4 & w1) {
+    const ushort4 sh  = (part == 0) ? ushort4(15, 14, 13, 12) : ushort4(11, 10, 9, 8);
+    const ushort4 sm0 = (ushort4((ushort) m.sg0) << sh) & 0x8000u;
+    const ushort4 sm1 = (ushort4((ushort) m.sg1) << sh) & 0x8000u;
+    if (IQ_KIND == 1) {
+        threadgroup const half4 * slut = (threadgroup const half4 *) shmem;
+        const uint b0 = (part == 0) ? m.idx0 : m.idx2;
+        const uint b1 = (part == 0) ? m.idx1 : m.idx3;
+        w0 = as_type<half4>(as_type<ushort4>(slut[b0]) ^ sm0) * m.sc;
+        w1 = as_type<half4>(as_type<ushort4>(slut[b1]) ^ sm1) * m.sc;
+    } else if (H4_LUT) {
+        threadgroup const half4 * slut = (threadgroup const half4 *) shmem;
+        w0 = as_type<half4>(as_type<ushort4>(slut[((uint) m.idx0 << 1) + part]) ^ sm0) * m.sc;
+        w1 = as_type<half4>(as_type<ushort4>(slut[((uint) m.idx1 << 1) + part]) ^ sm1) * m.sc;
+    } else {
+        threadgroup const uint64_t * svalues = (threadgroup const uint64_t *) shmem;
+        const uint64_t g0 = svalues[m.idx0];
+        const uint64_t g1 = svalues[m.idx1];
+        const uchar4 c0 = as_type<uchar4>(part == 0 ? (uint32_t) g0 : (uint32_t)(g0 >> 32));
+        const uchar4 c1 = as_type<uchar4>(part == 0 ? (uint32_t) g1 : (uint32_t)(g1 >> 32));
+        w0 = as_type<half4>(as_type<ushort4>(half4(c0)) ^ sm0) * m.sc;
+        w1 = as_type<half4>(as_type<ushort4>(half4(c1)) ^ sm1) * m.sc;
+    }
+}
+
+template<int IQ_KIND>
+constexpr inline uint iq_grp_blk_bytes() {
+    return (IQ_KIND == 0) ? sizeof(block_iq2_xs) : ((IQ_KIND == 1) ? sizeof(block_iq3_xxs) : sizeof(block_iq2_s));
+}
+
+template<int IQ_KIND, short NT, short NSG, bool FUSED, bool H4_LUT>
+kernel void kernel_mul_mm_id_iq_grp(
+        constant ggml_metal_kargs_mul_mm_id & args,
+        device const char * src0_gate,
+        device const char * src0_up,
+        device const char * src1,
+        device const char * htpe,
+        device const char * hids,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    device const uint32_t * tpe_u32 = (device const uint32_t *) htpe;
+    const int tile = tgpig.x;
+    if (tile >= (int) tpe_u32[0]) {
+        return;
+    }
+
+    iq_grp_load_lut<IQ_KIND, H4_LUT>(shmem, sgitg * 32 + tiisg, NSG * 32);
+
+    const int   im  = (int)   tpe_u32[3 + 3*tile + 0];
+    const int   idb = (int)   tpe_u32[3 + 3*tile + 1];
+    const short nr1 = (short) tpe_u32[3 + 3*tile + 2];
+
+    const short fm    = iq_grp_mma_fm(tiisg);
+    const short fn    = iq_grp_mma_fn(tiisg);
+    const int   r0_sg = (tgpig.y * NSG + sgitg) * (8 * NT);
+    if (r0_sg >= args.ne0) {
+        return;
+    }
+
+    device const char * g_mat = src0_gate + (uint64_t) im * args.nb02;
+    device const char * u_mat = FUSED ? (src0_up + (uint64_t) im * args.nb02) : g_mat;
+
+    device const int32_t * ids_i32 = (device const int32_t *) hids;
+    const int id0 = ids_i32[idb + min((short) fn,       (short)(nr1 - 1))];
+    const int id1 = ids_i32[idb + min((short)(fn + 1),  (short)(nr1 - 1))];
+
+    const short ide0 = id0 % args.ne20;
+    const int   idt0 = id0 / args.ne20;
+    const short ide1 = id1 % args.ne20;
+    const int   idt1 = id1 / args.ne20;
+
+    const short i11_0 = ide0 % args.ne11;
+    const short i11_1 = ide1 % args.ne11;
+
+    device const float4 * y0 = (device const float4 *)(src1 + (uint64_t) idt0 * args.nb12 + (uint64_t) i11_0 * args.nb11) + 2*fm;
+    device const float4 * y1 = (device const float4 *)(src1 + (uint64_t) idt1 * args.nb12 + (uint64_t) i11_1 * args.nb11) + 2*fm;
+
+    float acc_g[NT][2];
+    float acc_u[FUSED ? NT : 1][2];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        acc_g[t][0] = 0.0f;
+        acc_g[t][1] = 0.0f;
+        if (FUSED) {
+            acc_u[t][0] = 0.0f;
+            acc_u[t][1] = 0.0f;
+        }
+    }
+
+    const int   nblk      = args.ne00 >> 8;
+    const short fn_half   = fn >> 1;
+    constexpr uint BLK_B  = iq_grp_blk_bytes<IQ_KIND>();
+
+    for (int iblk = 0; iblk < nblk; ++iblk) {
+        for (short pass = 0; pass < (FUSED ? 2 : 1); ++pass) {
+            device const char * mat = (pass == 0) ? g_mat : u_mat;
+
+            simdgroup_float8x8 mp[NT];
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                mp[t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            }
+
+            for (short gs = 0; gs < 4; ++gs) {
+                const int   g  = (iblk << 2) + gs;
+                const short il = (gs << 2) + fn_half;
+
+                iq_grp_meta meta[NT];
+                FOR_UNROLL (short t = 0; t < NT; ++t) {
+                    const int r = min(r0_sg + 8*t + fm, args.ne0 - 1);
+                    meta[t] = iq_grp_load_meta<IQ_KIND>(mat + (uint64_t) r * args.nb01 + (uint64_t) iblk * BLK_B, il);
+                }
+
+                FOR_UNROLL (short part = 0; part < 2; ++part) {
+                    const float4 a = y0[16*g + part];
+                    const float4 b = y1[16*g + part];
+                    simdgroup_float8x8 mb[4];
+                    FOR_UNROLL (short s = 0; s < 4; ++s) {
+                        mb[s].thread_elements()[0] = a[s];
+                        mb[s].thread_elements()[1] = b[s];
+                    }
+
+                    half4 w0[NT], w1[NT];
+                    FOR_UNROLL (short t = 0; t < NT; ++t) {
+                        iq_grp_deq_part<IQ_KIND, H4_LUT>(meta[t], part, shmem, w0[t], w1[t]);
+                    }
+
+                    FOR_UNROLL (short s = 0; s < 4; ++s) {
+                        FOR_UNROLL (short t = 0; t < NT; ++t) {
+                            simdgroup_half8x8 ma;
+                            ma.thread_elements()[0] = w0[t][s];
+                            ma.thread_elements()[1] = w1[t][s];
+                            simdgroup_multiply_accumulate(mp[t], ma, mb[s], mp[t]);
+                        }
+                    }
+                }
+            }
+
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                const int r = min(r0_sg + 8*t + fm, args.ne0 - 1);
+                const float df = (float)(*(device const half *)(mat + (uint64_t) r * args.nb01 + (uint64_t) iblk * BLK_B));
+                if (!FUSED || pass == 0) {
+                    acc_g[t][0] = fma(df, mp[t].thread_elements()[0], acc_g[t][0]);
+                    acc_g[t][1] = fma(df, mp[t].thread_elements()[1], acc_g[t][1]);
+                } else {
+                    acc_u[t][0] = fma(df, mp[t].thread_elements()[0], acc_u[t][0]);
+                    acc_u[t][1] = fma(df, mp[t].thread_elements()[1], acc_u[t][1]);
+                }
+            }
+        }
+    }
+
+    constexpr float post = (IQ_KIND == 1) ? 0.25f : 0.125f;
+    if (fn < nr1) {
+        device float * d0 = (device float *) dst + (uint64_t) ide0 * args.ne0 + (uint64_t) idt0 * args.ne1 * args.ne0;
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            const int r = r0_sg + 8*t + fm;
+            if (r < args.ne0) {
+                const float g = acc_g[t][0] * post;
+                d0[r] = FUSED ? ((g / (1.0f + exp(-g))) * (acc_u[t][0] * post)) : g;
+            }
+        }
+    }
+    if (fn + 1 < nr1) {
+        device float * d1 = (device float *) dst + (uint64_t) ide1 * args.ne0 + (uint64_t) idt1 * args.ne1 * args.ne0;
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            const int r = r0_sg + 8*t + fm;
+            if (r < args.ne0) {
+                const float g = acc_g[t][1] * post;
+                d1[r] = FUSED ? ((g / (1.0f + exp(-g))) * (acc_u[t][1] * post)) : g;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mm_id_iq_grp<0, 2, 4, false, true>) mul_mm_id_iq_grp_t;
+
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_xs_f32_nt2_s4")]]        kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<0, 2, 4, false, true >;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_xs_f32_nt2_s4")]] kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<0, 2, 4, true,  true >;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt2_s4")]]       kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 2, 4, false, true >;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt4_s4")]]       kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 4, 4, false, true >;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq3_xxs_f32_nt2_s4")]]kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 2, 4, true,  true >;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s4_u64")]]     kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 4, false, false>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s8_h4")]]        kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 8, false, true >;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_s_f32_nt2_s4_u64")]] kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 4, true,  false>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_s_f32_nt2_s8_h4")]]  kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 8, true,  true >;

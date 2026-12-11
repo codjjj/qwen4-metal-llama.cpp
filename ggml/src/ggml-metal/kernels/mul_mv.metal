@@ -4338,5 +4338,59 @@ template [[host_name("kernel_mul_mv_id_swiglu_iq2_xs_f32")]]  kernel void kernel
 template [[host_name("kernel_mul_mv_id_swiglu_iq3_xxs_f32")]] kernel void kernel_mul_mv_id_swiglu_iq_f32<1>(constant ggml_metal_kargs_mul_mv_id &, device const char *, device const char *, device const char *, device char *, device const char *, threadgroup char *, uint3, ushort, ushort, ushort, ushort3);
 template [[host_name("kernel_mul_mv_id_swiglu_iq2_s_f32")]]   kernel void kernel_mul_mv_id_swiglu_iq_f32<2>(constant ggml_metal_kargs_mul_mv_id &, device const char *, device const char *, device const char *, device char *, device const char *, threadgroup char *, uint3, ushort, ushort, ushort, ushort3);
 
+// Singleton M=1 expert dispatcher reading backward singleton entries emitted by hybrid kernel_mul_mm_id_map0.
+// Runs concurrently with kernel_mul_mm_id_iq_grp on disjoint output rows so singletons pay zero MMA overhead.
+template<int IQ_KIND, bool FUSED>
+kernel void kernel_mul_mv_id_iq_single_f32(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0_gate,
+        device const char * src0_up,
+        device const char * src1,
+        device       char * dst,
+        device const char * htpe,
+        device const char * hids,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    device const uint32_t * tpe_u32 = (device const uint32_t *) htpe;
+    const uint32_t n_sing = tpe_u32[1];
+    if (tgpig.z >= n_sing) {
+        return;
+    }
+
+    const uint32_t max_tiles = tpe_u32[2];
+    const uint32_t slot      = max_tiles - 1 - tgpig.z;
+    const int32_t  i02       = (int32_t) tpe_u32[3 + 3*slot + 0];
+    const int32_t  idb       = (int32_t) tpe_u32[3 + 3*slot + 1];
+
+    const int32_t  id   = ((device const int32_t *) hids)[idb];
+    const int      iid1 = id / args.nei0;
+    const int      idx  = id % args.nei0;
+    const int64_t  i11  = idx % args.ne11;
+
+    device const char  * g_mat   = src0_gate + (uint64_t) i02 * args.nb02;
+    device const char  * u_mat   = FUSED ? (src0_up + (uint64_t) i02 * args.nb02) : g_mat;
+    device const float * y       = (device const float *)(src1 + (uint64_t) i11 * args.nb11 + (uint64_t) iid1 * args.nb12);
+    device float       * dst_f32 = (device float *)(dst + ((uint64_t) idx * args.ne0 + (uint64_t) iid1 * args.ne1 * args.ne0) * sizeof(float));
+
+    if (FC_mul_mv_split) {
+        if (FC_mul_mv_nxpsg == 16) {
+            mul_mv_iq_m1_body<IQ_KIND, 16, 4, FUSED>(g_mat, u_mat, y, dst_f32, args.ne00, args.ne01, args.nb01, shmem, tgpig.x, tiisg, sgitg);
+        } else {
+            mul_mv_iq_m1_body<IQ_KIND, 8, 2, FUSED>(g_mat, u_mat, y, dst_f32, args.ne00, args.ne01, args.nb01, shmem, tgpig.x, tiisg, sgitg);
+        }
+    } else {
+        mul_mv_iq_m1_body<IQ_KIND, 32, 4, FUSED>(g_mat, u_mat, y, dst_f32, args.ne00, args.ne01, args.nb01, shmem, tgpig.x, tiisg, sgitg);
+    }
+}
+
+template [[host_name("kernel_mul_mv_id_iq_single_iq2_xs_f32")]]        kernel void kernel_mul_mv_id_iq_single_f32<0, false>(constant ggml_metal_kargs_mul_mv_id &, device const char *, device const char *, device const char *, device char *, device const char *, device const char *, threadgroup char *, uint3, ushort, ushort);
+template [[host_name("kernel_mul_mv_id_iq_single_iq3_xxs_f32")]]       kernel void kernel_mul_mv_id_iq_single_f32<1, false>(constant ggml_metal_kargs_mul_mv_id &, device const char *, device const char *, device const char *, device char *, device const char *, device const char *, threadgroup char *, uint3, ushort, ushort);
+template [[host_name("kernel_mul_mv_id_iq_single_iq2_s_f32")]]         kernel void kernel_mul_mv_id_iq_single_f32<2, false>(constant ggml_metal_kargs_mul_mv_id &, device const char *, device const char *, device const char *, device char *, device const char *, device const char *, threadgroup char *, uint3, ushort, ushort);
+template [[host_name("kernel_mul_mv_id_iq_single_swiglu_iq2_xs_f32")]] kernel void kernel_mul_mv_id_iq_single_f32<0, true >(constant ggml_metal_kargs_mul_mv_id &, device const char *, device const char *, device const char *, device char *, device const char *, device const char *, threadgroup char *, uint3, ushort, ushort);
+template [[host_name("kernel_mul_mv_id_iq_single_swiglu_iq3_xxs_f32")]]kernel void kernel_mul_mv_id_iq_single_f32<1, true >(constant ggml_metal_kargs_mul_mv_id &, device const char *, device const char *, device const char *, device char *, device const char *, device const char *, threadgroup char *, uint3, ushort, ushort);
+template [[host_name("kernel_mul_mv_id_iq_single_swiglu_iq2_s_f32")]]  kernel void kernel_mul_mv_id_iq_single_f32<2, true >(constant ggml_metal_kargs_mul_mv_id &, device const char *, device const char *, device const char *, device char *, device const char *, device const char *, threadgroup char *, uint3, ushort, ushort);
+
 #undef IQ_ACC8_F32
 #undef IQ_ROWS_M1_F32_PASS
