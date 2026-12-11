@@ -134,6 +134,98 @@ template [[host_name("kernel_flash_attn_ext_rows_bf16")]] kernel kernel_flash_at
 #endif
 template [[host_name("kernel_flash_attn_ext_rows_f8_e4m3")]] kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<uint8_t>;
 
+// gather quantized K/V cache rows (Q4_0 = 18B/32el, Q8_0 = 34B/32el) referenced by kv_rows into contiguous quantized buffers
+// avoids O(n_kv) upfront F16 dequantization on long-context QSA / unified KV cache when using non-vec FA kernels
+template <typename block_t, short QK>
+kernel void kernel_flash_attn_ext_rows_q(
+        constant ggml_metal_kargs_flash_attn_ext_rows & args,
+        device const char * k_src,
+        device const char * v_src,
+        device const int  * rows,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr int64_t us_per_blk = sizeof(block_t) / 2;
+
+    const int64_t i1 = tgpig[0]; // row index
+    const int64_t i3 = tgpig[1]; // stream
+
+    const int64_t row = rows[i1 + i3*args.ne11];
+
+    // K: gathered layout [DK/QK blocks, n_rows, n_head_kv, n_streams]
+    {
+        const int64_t n_blk  = args.ne10 / QK;
+        const int64_t row_us = n_blk * us_per_blk;
+        device ushort * k_dst = (device ushort *) (dst + i3*args.ne_12_2*args.ne11*(row_us*2));
+
+        if (row >= 0) {
+            if ((row_us & 3) == 0 && (args.nb11 & 7) == 0 && (args.nb12 & 7) == 0 && (((ulong) k_src) & 7) == 0) {
+                const int64_t row_u4 = row_us >> 2;
+                device ushort4 * k_dst4 = (device ushort4 *) k_dst;
+                for (int64_t i = tiitg; i < args.ne_12_2*row_u4; i += ntg.x) {
+                    const int64_t i2 = i / row_u4;
+                    const int64_t i0 = i % row_u4;
+                    device const ushort4 * s = (device const ushort4 *) (k_src + row*args.nb11 + i2*args.nb12);
+                    k_dst4[(i2*args.ne11 + i1)*row_u4 + i0] = s[i0];
+                }
+            } else {
+                for (int64_t i = tiitg; i < args.ne_12_2*row_us; i += ntg.x) {
+                    const int64_t i2 = i / row_us;
+                    const int64_t i0 = i % row_us;
+                    device const ushort * s = (device const ushort *) (k_src + row*args.nb11 + i2*args.nb12);
+                    k_dst[(i2*args.ne11 + i1)*row_us + i0] = s[i0];
+                }
+            }
+        } else {
+            // Setting each block's half scale d = 0 guarantees exact 0.0f on dequantize_q4_0/q8_0 with 9-17x less write traffic
+            for (int64_t i = tiitg; i < args.ne_12_2*n_blk; i += ntg.x) {
+                const int64_t i2 = i / n_blk;
+                const int64_t ib = i % n_blk;
+                k_dst[(i2*args.ne11 + i1)*row_us + ib*us_per_blk] = 0;
+            }
+        }
+    }
+
+    // V: gathered layout [DV/QK blocks, n_rows, n_head_kv, n_streams] (skip when ne20 == 0, i.e. V is view of K)
+    if (args.ne20 > 0) {
+        const int64_t n_blk  = args.ne20 / QK;
+        const int64_t row_us = n_blk * us_per_blk;
+        device ushort * v_dst = (device ushort *) (dst + args.v_off + i3*args.ne_12_2*args.ne11*(row_us*2));
+
+        if (row >= 0) {
+            if ((row_us & 3) == 0 && (args.nb21 & 7) == 0 && (args.nb22 & 7) == 0 && (((ulong) v_src) & 7) == 0) {
+                const int64_t row_u4 = row_us >> 2;
+                device ushort4 * v_dst4 = (device ushort4 *) v_dst;
+                for (int64_t i = tiitg; i < args.ne_12_2*row_u4; i += ntg.x) {
+                    const int64_t i2 = i / row_u4;
+                    const int64_t i0 = i % row_u4;
+                    device const ushort4 * s = (device const ushort4 *) (v_src + row*args.nb21 + i2*args.nb22);
+                    v_dst4[(i2*args.ne11 + i1)*row_u4 + i0] = s[i0];
+                }
+            } else {
+                for (int64_t i = tiitg; i < args.ne_12_2*row_us; i += ntg.x) {
+                    const int64_t i2 = i / row_us;
+                    const int64_t i0 = i % row_us;
+                    device const ushort * s = (device const ushort *) (v_src + row*args.nb21 + i2*args.nb22);
+                    v_dst[(i2*args.ne11 + i1)*row_us + i0] = s[i0];
+                }
+            }
+        } else {
+            for (int64_t i = tiitg; i < args.ne_12_2*n_blk; i += ntg.x) {
+                const int64_t i2 = i / n_blk;
+                const int64_t ib = i % n_blk;
+                v_dst[(i2*args.ne11 + i1)*row_us + ib*us_per_blk] = 0;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_rows_q<block_q4_0, QK4_0>) kernel_flash_attn_ext_rows_q_t;
+
+template [[host_name("kernel_flash_attn_ext_rows_q4_0")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_q4_0, QK4_0>;
+template [[host_name("kernel_flash_attn_ext_rows_q8_0")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_q8_0, QK8_0>;
+
 constant bool FC_flash_attn_ext_pad_has_mask [[function_constant(FC_FLASH_ATTN_EXT_PAD + 0)]];
 constant bool FC_flash_attn_ext_pad_has_rows [[function_constant(FC_FLASH_ATTN_EXT_PAD + 1)]];
 

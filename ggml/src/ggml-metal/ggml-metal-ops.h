@@ -23,7 +23,11 @@ ggml_metal_op_t ggml_metal_op_init(
 
 void ggml_metal_op_free(ggml_metal_op_t ctx);
 
+void ggml_metal_op_set_encoder(ggml_metal_op_t ctx, ggml_metal_encoder_t enc);
+
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
+
+struct ggml_tensor * ggml_metal_op_node(ggml_metal_op_t ctx, int idx);
 
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
@@ -54,6 +58,8 @@ bool ggml_metal_op_top_k_use_radix(const struct ggml_tensor * op);
 
 size_t ggml_metal_op_top_k_extra(const struct ggml_tensor * op);
 
+size_t ggml_metal_op_custom_extra(const struct ggml_tensor * op);
+
 size_t ggml_metal_op_conv_2d_extra_tmp(const struct ggml_tensor * op);
 
 int ggml_metal_op_concat            (ggml_metal_op_t ctx, int idx);
@@ -69,6 +75,7 @@ int ggml_metal_op_set_rows          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_diag              (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_lightning_indexer (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_top_k_mask        (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_custom            (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_dsv4_hc           (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_soft_max          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_ssm_conv          (ggml_metal_op_t ctx, int idx);

@@ -626,6 +626,416 @@ static enum ggml_status ggml_metal_graph_compute_profile(ggml_metal_t ctx, struc
     return GGML_STATUS_SUCCESS;
 }
 
+typedef struct {
+    char   key[112];
+    double gpu_ms;
+    int    passes;
+    int    dispatches;
+} ggml_metal_prof_cb_entry;
+
+typedef struct {
+    uint64_t sig;
+    int      calls;
+    int      dumps;
+    double   last_unsplit_ms;
+    double   min_unsplit_ms;
+    int      last_unsplit_dispatches;
+} ggml_metal_prof_cb_shape;
+
+typedef struct {
+    const struct ggml_tensor * node;
+    const struct ggml_tensor * node_last;
+    int                        n_fuse;
+    int                        n_disp;
+    int                        csb_idx;
+    int                        sample_off;
+} ggml_metal_prof_cb_pass;
+
+static uint64_t ggml_metal_graph_sig(const struct ggml_cgraph * gf) {
+    uint64_t h = 14695981039346656037ULL;
+    h ^= (uint64_t) gf->n_nodes; h *= 1099511628211ULL;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const struct ggml_tensor * n = gf->nodes[i];
+        h ^= (uint64_t) n->op; h *= 1099511628211ULL;
+        h ^= (uint64_t) n->ne[0]; h *= 1099511628211ULL;
+        h ^= (uint64_t) n->ne[1]; h *= 1099511628211ULL;
+        h ^= (uint64_t) n->ne[2]; h *= 1099511628211ULL;
+        if (n->src[0]) { h ^= (uint64_t) n->src[0]->type; h *= 1099511628211ULL; }
+    }
+    return h;
+}
+
+static enum ggml_status ggml_metal_graph_compute_profile_cb(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    static ggml_metal_prof_cb_shape shapes[64];
+    static int n_shapes = 0;
+    static int cfg_warmup = -1;
+    static int cfg_max_dumps = -1;
+
+    if (cfg_warmup < 0) {
+        const char * wv = getenv("GGML_METAL_PROFILE_CB_WARMUP");
+        cfg_warmup = (wv && wv[0]) ? atoi(wv) : 5;
+        const char * mv = getenv("GGML_METAL_PROFILE_CB_MAX");
+        cfg_max_dumps = (mv && mv[0]) ? atoi(mv) : 1;
+    }
+
+    const uint64_t sig = ggml_metal_graph_sig(gf);
+    ggml_metal_prof_cb_shape * sh = NULL;
+    for (int i = 0; i < n_shapes; ++i) {
+        if (shapes[i].sig == sig) { sh = &shapes[i]; break; }
+    }
+    if (!sh && n_shapes < 64) {
+        sh = &shapes[n_shapes++];
+        memset(sh, 0, sizeof(*sh));
+        sh->sig = sig;
+        sh->min_unsplit_ms = 1e30;
+    }
+
+    const int call_idx = sh ? sh->calls++ : 0;
+    const bool do_sample = (call_idx >= cfg_warmup) && (cfg_max_dumps == 0 || !sh || sh->dumps < cfg_max_dumps);
+
+    id<MTLDevice>       device = ggml_metal_device_get_obj(ctx->dev);
+    id<MTLCommandQueue> queue  = ggml_metal_device_get_queue(ctx->dev);
+
+    ggml_metal_device_rsets_keep_alive(ctx->dev);
+
+    @autoreleasepool {
+        if (ctx->cmd_buf_last) {
+            [ctx->cmd_buf_last waitUntilCompleted];
+            ctx->cmd_buf_last = nil;
+        }
+
+        if (!do_sample) {
+            // Unsplit single-CB production run (exact steady-state GPU clock & concurrency reference)
+            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+            [cmd_buf retain];
+            [cmd_buf enqueue];
+
+            ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, NULL, gf, ctx->finfo, 0, gf->n_nodes,
+                    ctx->use_concurrency, false, 0);
+            ggml_metal_encoder_t enc = ggml_metal_encoder_init(cmd_buf, ctx->use_concurrency);
+            ggml_metal_op_set_encoder(ctx_op, enc);
+
+            const int n_nodes = ggml_metal_op_n_nodes(ctx_op);
+            for (int idx = 0; idx < n_nodes; ++idx) {
+                const int res = ggml_metal_op_encode(ctx_op, idx);
+                if (res == 0) break;
+                idx += res - 1;
+            }
+            const int n_disp = ggml_metal_encoder_get_n_dispatches(enc);
+            ggml_metal_op_free(ctx_op);
+
+            [cmd_buf commit];
+            [cmd_buf waitUntilCompleted];
+            const MTLCommandBufferStatus status = [cmd_buf status];
+            const double gpu_ms = ([cmd_buf GPUEndTime] - [cmd_buf GPUStartTime]) * 1000.0;
+            [cmd_buf release];
+
+            if (status != MTLCommandBufferStatusCompleted) {
+                return GGML_STATUS_FAILED;
+            }
+            if (sh) {
+                sh->last_unsplit_ms = gpu_ms;
+                sh->last_unsplit_dispatches = n_disp;
+                if (call_idx >= 1 && gpu_ms > 0.0 && gpu_ms < sh->min_unsplit_ms) {
+                    sh->min_unsplit_ms = gpu_ms;
+                }
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+
+        if (sh) {
+            sh->dumps++;
+        }
+
+        // Find timestamp counter set
+        id<MTLCounterSet> ts_set = nil;
+        for (id<MTLCounterSet> cs in [device counterSets]) {
+            if ([[cs name] isEqualToString:MTLCommonCounterSetTimestamp]) {
+                ts_set = cs;
+                break;
+            }
+        }
+        const bool can_sample = (ts_set != nil) && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary];
+
+        // Apple7 enforces <= 32768 B (4096 timestamp samples = 2048 passes) per MTLCounterSampleBuffer
+        const int MAX_SAMPLES_PER_CSB = 4096;
+        const int MAX_CSBS = 16;
+        id<MTLCounterSampleBuffer> csbs[MAX_CSBS];
+        memset(csbs, 0, sizeof(csbs));
+        int n_csbs = 0;
+
+        ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, NULL, gf, ctx->finfo, 0, gf->n_nodes,
+                ctx->use_concurrency, false, 0);
+        const int n_op_nodes = ggml_metal_op_n_nodes(ctx_op);
+
+        ggml_metal_prof_cb_pass * passes = (ggml_metal_prof_cb_pass *) calloc(n_op_nodes + 1, sizeof(ggml_metal_prof_cb_pass));
+        int n_passes = 0;
+        int total_dispatches = 0;
+
+        id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+        [cmd_buf retain];
+        [cmd_buf enqueue];
+
+        // Serialize passes with an MTLFence so Apple Silicon does not overlap independent compute passes
+        // and double-count their GPU spans (unsplit_cb_gpu captures true concurrent production time!).
+        id<MTLFence> fence = [device newFence];
+
+        const double wall_t0 = CFAbsoluteTimeGetCurrent();
+
+        for (int idx = 0; idx < n_op_nodes; ) {
+            struct ggml_tensor * node = ggml_metal_op_node(ctx_op, idx);
+            if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                idx += 1;
+                continue;
+            }
+
+            void * csb_ptr = NULL;
+            int csb_idx = -1;
+            int sample_off = -1;
+
+            if (can_sample) {
+                const int sidx = 2 * n_passes;
+                csb_idx = sidx / MAX_SAMPLES_PER_CSB;
+                sample_off = sidx % MAX_SAMPLES_PER_CSB;
+                if (csb_idx < MAX_CSBS) {
+                    if (csbs[csb_idx] == nil) {
+                        MTLCounterSampleBufferDescriptor * desc = [MTLCounterSampleBufferDescriptor new];
+                        desc.counterSet  = ts_set;
+                        desc.sampleCount = MAX_SAMPLES_PER_CSB;
+                        desc.storageMode = MTLStorageModeShared;
+                        NSError * err = nil;
+                        csbs[csb_idx] = [device newCounterSampleBufferWithDescriptor:desc error:&err];
+                        [desc release];
+                        if (csbs[csb_idx] != nil) {
+                            if (csb_idx + 1 > n_csbs) n_csbs = csb_idx + 1;
+                        }
+                    }
+                    csb_ptr = (void *) csbs[csb_idx];
+                }
+            }
+
+            // End previous pass encoder BEFORE creating the next encoder on the same command buffer
+            ggml_metal_op_set_encoder(ctx_op, NULL);
+
+            ggml_metal_encoder_t enc = ggml_metal_encoder_init_sampled(cmd_buf, ctx->use_concurrency,
+                    csb_ptr, sample_off, sample_off + 1);
+            if (fence != nil && n_passes > 0) {
+                ggml_metal_encoder_wait_fence(enc, (void *) fence);
+            }
+            ggml_metal_op_set_encoder(ctx_op, enc);
+
+            const int res = ggml_metal_op_encode(ctx_op, idx);
+            if (res == 0) {
+                break;
+            }
+            if (fence != nil) {
+                ggml_metal_encoder_update_fence(enc, (void *) fence);
+            }
+            const int n_disp = ggml_metal_encoder_get_n_dispatches(enc);
+            total_dispatches += n_disp;
+
+            passes[n_passes].node       = node;
+            passes[n_passes].node_last  = ggml_metal_op_node(ctx_op, idx + res - 1);
+            passes[n_passes].n_fuse     = res;
+            passes[n_passes].n_disp     = n_disp;
+            passes[n_passes].csb_idx    = csb_ptr ? csb_idx : -1;
+            passes[n_passes].sample_off = csb_ptr ? sample_off : -1;
+            n_passes++;
+
+            idx += res;
+        }
+
+        ggml_metal_op_free(ctx_op);
+        if (fence != nil) {
+            [fence release];
+        }
+
+        [cmd_buf commit];
+        [cmd_buf waitUntilCompleted];
+        const double wall_ms = (CFAbsoluteTimeGetCurrent() - wall_t0) * 1000.0;
+        const MTLCommandBufferStatus status = [cmd_buf status];
+        const double sampled_cb_ms = ([cmd_buf GPUEndTime] - [cmd_buf GPUStartTime]) * 1000.0;
+        [cmd_buf release];
+
+        if (status != MTLCommandBufferStatusCompleted) {
+            for (int b = 0; b < n_csbs; ++b) { [csbs[b] release]; }
+            free(passes);
+            return GGML_STATUS_FAILED;
+        }
+
+        // Resolve counter sample buffers
+        const MTLCounterResultTimestamp * resolved[MAX_CSBS];
+        NSData * resolved_data[MAX_CSBS];
+        memset(resolved, 0, sizeof(resolved));
+        memset(resolved_data, 0, sizeof(resolved_data));
+
+        for (int b = 0; b < n_csbs; ++b) {
+            if (csbs[b] == nil) continue;
+            const int remaining = 2 * n_passes - b * MAX_SAMPLES_PER_CSB;
+            const int count = MIN(MAX_SAMPLES_PER_CSB, remaining);
+            if (count > 0) {
+                resolved_data[b] = [csbs[b] resolveCounterRange:NSMakeRange(0, count)];
+                if (resolved_data[b] != nil) {
+                    resolved[b] = (const MTLCounterResultTimestamp *) [resolved_data[b] bytes];
+                }
+            }
+        }
+
+        ggml_metal_prof_cb_entry entries[512];
+        int n_entries = 0;
+        ggml_metal_prof_cb_entry families[64];
+        int n_families = 0;
+
+        double sum_op_ms = 0.0;
+        double sum_gap_ms = 0.0;
+        double sum_ov_ms = 0.0;
+        int n_gaps = 0;
+        int n_ov = 0;
+        int n_bad = 0;
+        uint64_t first_ts = 0, last_ts = 0, prev_end = 0;
+
+        for (int p = 0; p < n_passes; ++p) {
+            const int b   = passes[p].csb_idx;
+            const int off = passes[p].sample_off;
+            double op_ms = 0.0;
+            if (b >= 0 && resolved[b] != NULL) {
+                const uint64_t t0 = resolved[b][off].timestamp;
+                const uint64_t t1 = resolved[b][off + 1].timestamp;
+                if (t0 != MTLCounterErrorValue && t1 != MTLCounterErrorValue && t1 >= t0) {
+                    op_ms = (double)(t1 - t0) * 1e-6;
+                    sum_op_ms += op_ms;
+                    if (first_ts == 0) first_ts = t0;
+                    if (t1 > last_ts) last_ts = t1;
+                    if (prev_end != 0) {
+                        if (t0 >= prev_end) {
+                            sum_gap_ms += (double)(t0 - prev_end) * 1e-6;
+                            n_gaps++;
+                        } else {
+                            sum_ov_ms += (double)(prev_end - t0) * 1e-6;
+                            n_ov++;
+                        }
+                    }
+                    if (t1 > prev_end) prev_end = t1;
+                } else {
+                    n_bad++;
+                }
+            }
+
+            const struct ggml_tensor * node = passes[p].node;
+            const struct ggml_tensor * last = passes[p].node_last ? passes[p].node_last : node;
+            const char * op_name = ggml_op_name(node->op);
+            const char * t0_name = node->src[0] ? ggml_type_name(node->src[0]->type) : "-";
+            char key[112];
+            if (passes[p].n_fuse > 1) {
+                snprintf(key, sizeof(key), "%s..%s[%s] (f=%d,ne0=%lld,ne1=%lld,ne2=%lld)",
+                         op_name, ggml_op_name(last->op), t0_name, passes[p].n_fuse,
+                         (long long) last->ne[0], (long long) last->ne[1], (long long) last->ne[2]);
+            } else {
+                snprintf(key, sizeof(key), "%s[%s] (f=1,ne0=%lld,ne1=%lld,ne2=%lld)",
+                         op_name, t0_name,
+                         (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2]);
+            }
+
+            int found = -1;
+            for (int e = 0; e < n_entries; ++e) {
+                if (strcmp(entries[e].key, key) == 0) { found = e; break; }
+            }
+            if (found < 0 && n_entries < 512) {
+                found = n_entries++;
+                strncpy(entries[found].key, key, sizeof(entries[found].key) - 1);
+                entries[found].key[sizeof(entries[found].key) - 1] = '\0';
+                entries[found].gpu_ms = 0.0;
+                entries[found].passes = 0;
+                entries[found].dispatches = 0;
+            }
+            if (found >= 0) {
+                entries[found].gpu_ms     += op_ms;
+                entries[found].passes     += 1;
+                entries[found].dispatches += passes[p].n_disp;
+            }
+
+            // Family aggregation by op name
+            int ff = -1;
+            for (int f = 0; f < n_families; ++f) {
+                if (strcmp(families[f].key, op_name) == 0) { ff = f; break; }
+            }
+            if (ff < 0 && n_families < 64) {
+                ff = n_families++;
+                strncpy(families[ff].key, op_name, sizeof(families[ff].key) - 1);
+                families[ff].key[sizeof(families[ff].key) - 1] = '\0';
+                families[ff].gpu_ms = 0.0;
+                families[ff].passes = 0;
+                families[ff].dispatches = 0;
+            }
+            if (ff >= 0) {
+                families[ff].gpu_ms     += op_ms;
+                families[ff].passes     += 1;
+                families[ff].dispatches += passes[p].n_disp;
+            }
+        }
+
+        // Sort descending by gpu_ms
+        for (int a = 0; a < n_entries; ++a) {
+            for (int b = a + 1; b < n_entries; ++b) {
+                if (entries[b].gpu_ms > entries[a].gpu_ms) {
+                    ggml_metal_prof_cb_entry tmp = entries[a];
+                    entries[a] = entries[b];
+                    entries[b] = tmp;
+                }
+            }
+        }
+        for (int a = 0; a < n_families; ++a) {
+            for (int b = a + 1; b < n_families; ++b) {
+                if (families[b].gpu_ms > families[a].gpu_ms) {
+                    ggml_metal_prof_cb_entry tmp = families[a];
+                    families[a] = families[b];
+                    families[b] = tmp;
+                }
+            }
+        }
+
+        const double span_ms = (last_ts > first_ts) ? (double)(last_ts - first_ts) * 1e-6 : 0.0;
+        const double unsplit_last = sh ? sh->last_unsplit_ms : 0.0;
+        const double unsplit_min  = (sh && sh->min_unsplit_ms < 1e29) ? sh->min_unsplit_ms : unsplit_last;
+        const double true_bubble_ms = unsplit_last > 0.0 ? (unsplit_last - sum_op_ms) : 0.0;
+
+        fprintf(stderr, "\n=== GGML_METAL_PROFILE_CB (call=%d, n_nodes=%d, passes=%d, dispatches=%d, bad_ts=%d) ===\n",
+                call_idx, gf->n_nodes, n_passes, total_dispatches, n_bad);
+        fprintf(stderr, "  unsplit_cb_gpu : last=%7.2f ms, min=%7.2f ms (true steady-state single-CB, disp=%d)\n",
+                unsplit_last, unsplit_min, sh ? sh->last_unsplit_dispatches : total_dispatches);
+        fprintf(stderr, "  sum_op_gpu     : %7.2f ms | net_bubble(unsplit-sum)=%6.2f ms (%5.1f%% of unsplit)\n",
+                sum_op_ms, true_bubble_ms, unsplit_last > 0.0 ? 100.0 * true_bubble_ms / unsplit_last : 0.0);
+        fprintf(stderr, "  sampled_cb_gpu : %7.2f ms (span=%7.2f ms, pass_gaps=%6.2f ms, avg_gap=%5.2f us, ov=%d/%.2f ms, wall=%7.2f ms)\n",
+                sampled_cb_ms, span_ms, sum_gap_ms, n_gaps > 0 ? sum_gap_ms * 1000.0 / n_gaps : 0.0, n_ov, sum_ov_ms, wall_ms);
+
+        fprintf(stderr, "  --- Top-25 Op Groups (by steady-state HW GPU timestamp) ---\n");
+        int limit = n_entries < 25 ? n_entries : 25;
+        for (int e = 0; e < limit; ++e) {
+            fprintf(stderr, "  %6.2f ms (%5.1f%%) | p=%4d d=%4d | avg=%6.1f us | %s\n",
+                    entries[e].gpu_ms, sum_op_ms > 0.0 ? 100.0 * entries[e].gpu_ms / sum_op_ms : 0.0,
+                    entries[e].passes, entries[e].dispatches,
+                    entries[e].passes > 0 ? entries[e].gpu_ms * 1000.0 / entries[e].passes : 0.0,
+                    entries[e].key);
+        }
+        fprintf(stderr, "  --- Top-15 Op Families ---\n");
+        int flim = n_families < 15 ? n_families : 15;
+        for (int f = 0; f < flim; ++f) {
+            fprintf(stderr, "  %6.2f ms (%5.1f%%) | p=%4d d=%4d | avg=%6.1f us | %s\n",
+                    families[f].gpu_ms, sum_op_ms > 0.0 ? 100.0 * families[f].gpu_ms / sum_op_ms : 0.0,
+                    families[f].passes, families[f].dispatches,
+                    families[f].passes > 0 ? families[f].gpu_ms * 1000.0 / families[f].passes : 0.0,
+                    families[f].key);
+        }
+
+        for (int b = 0; b < n_csbs; ++b) {
+            if (csbs[b] != nil) [csbs[b] release];
+        }
+        free(passes);
+    }
+
+    return GGML_STATUS_SUCCESS;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     ggml_metal_flush_readbacks(ctx);
 
@@ -636,6 +1046,15 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
     if (gf->n_nodes == 0) {
         return GGML_STATUS_SUCCESS;
+    }
+
+    static int prof_cb_enabled = -1;
+    if (prof_cb_enabled < 0) {
+        const char * v = getenv("GGML_METAL_PROFILE_CB");
+        prof_cb_enabled = (v != NULL && v[0] != '\0' && v[0] != '0') ? 1 : 0;
+    }
+    if (prof_cb_enabled) {
+        return ggml_metal_graph_compute_profile_cb(ctx, gf);
     }
 
     static int prof_enabled = -1;

@@ -838,6 +838,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
 struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
+    int n_dispatches;
 };
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
@@ -856,9 +857,41 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
     return res;
 }
 
+ggml_metal_encoder_t ggml_metal_encoder_init_sampled(
+        ggml_metal_cmd_buf_t cmd_buf_raw,
+        bool concurrent,
+        void * sample_buf_raw,
+        int start_idx,
+        int end_idx) {
+    ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
+
+    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+
+    if (sample_buf_raw != NULL) {
+        MTLComputePassDescriptor * pd = [MTLComputePassDescriptor computePassDescriptor];
+        pd.dispatchType = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+        pd.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>) sample_buf_raw;
+        pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger) start_idx;
+        pd.sampleBufferAttachments[0].endOfEncoderSampleIndex   = (NSUInteger) end_idx;
+        res->obj = [cmd_buf computeCommandEncoderWithDescriptor:pd];
+    } else if (concurrent) {
+        res->obj = [cmd_buf computeCommandEncoderWithDispatchType: MTLDispatchTypeConcurrent];
+    } else {
+        res->obj = [cmd_buf computeCommandEncoder];
+    }
+
+    [res->obj retain];
+
+    return res;
+}
+
 void ggml_metal_encoder_free(ggml_metal_encoder_t encoder) {
     [encoder->obj release];
     free(encoder);
+}
+
+int ggml_metal_encoder_get_n_dispatches(ggml_metal_encoder_t encoder) {
+    return encoder ? encoder->n_dispatches : 0;
 }
 
 void ggml_metal_encoder_debug_group_push(ggml_metal_encoder_t encoder, const char * name) {
@@ -895,11 +928,20 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
 }
 
 void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2) {
+    encoder->n_dispatches++;
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 }
 
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+void ggml_metal_encoder_wait_fence(ggml_metal_encoder_t encoder, void * fence_raw) {
+    [encoder->obj waitForFence:(id<MTLFence>) fence_raw];
+}
+
+void ggml_metal_encoder_update_fence(ggml_metal_encoder_t encoder, void * fence_raw) {
+    [encoder->obj updateFence:(id<MTLFence>) fence_raw];
 }
 
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
@@ -2141,6 +2183,30 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     default:
                         return false;
                 }
+            }
+            if (strcmp(id, "ggml_internal_top_k_rows") == 0) {
+                const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+                if (op->src[0] == NULL || op->src[0]->type != GGML_TYPE_I32 ||
+                    (op->src[1] != NULL && op->src[1]->type != GGML_TYPE_F32) ||
+                    (op->src[2] != NULL && op->src[2]->type != GGML_TYPE_I32) ||
+                    (op->src[3] != NULL && op->src[3]->type != GGML_TYPE_I32) ||
+                    (op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) ||
+                    op->nb[0] != ggml_type_size(op->type) ||
+                    n_group < 1 || n_group > 32) {
+                    return false;
+                }
+                if (n_group == 1) {
+                    int64_t n_pow2 = 1;
+                    while (n_pow2 < op->src[0]->ne[0]) {
+                        n_pow2 <<= 1;
+                    }
+                    if ((size_t) n_pow2 * sizeof(int32_t) > dev->props.max_theadgroup_memory_size) {
+                        return false;
+                    }
+                } else if (!has_simdgroup_reduction) {
+                    return false;
+                }
+                return true;
             }
             return false;
         }
