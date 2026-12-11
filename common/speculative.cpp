@@ -1017,6 +1017,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
     int32_t swa_bound = 0;
 
+    // time split of the drafter calls: KV injection, block decode submit, wait for the block, host walk
+    int64_t t_inject_us     = 0;
+    int64_t t_dft_decode_us = 0;
+    int64_t t_dft_sync_us   = 0;
+    int64_t t_dft_walk_us   = 0;
+    size_t  n_inject_rows   = 0;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1227,6 +1234,9 @@ public:
 
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
+
+        common_time_meas tm(t_inject_us);
+        n_inject_rows += (size_t) n_tokens;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
@@ -1768,11 +1778,22 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
+        const int64_t t_decode_beg = ggml_time_us();
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
+
+        // waits for the block
+        const int64_t t_sync_beg = ggml_time_us();
+        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+        GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+
+        const int64_t t_walk_beg = ggml_time_us();
+        t_dft_decode_us += t_sync_beg - t_decode_beg;
+        t_dft_sync_us   += t_walk_beg - t_sync_beg;
+        common_time_meas tm_walk(t_dft_walk_us);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
@@ -1784,9 +1805,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const int32_t n_block_tokens = n_block[seq_id];
 
             auto & result = *dp.result;
-
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
@@ -1940,6 +1958,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
             }
         }
+    }
+
+    std::string stats_extra() const override {
+        if (n_call_draft == 0) {
+            return "";
+        }
+        const double n = (double) n_call_draft;
+        return string_format(", per draft [ms]: decode = %.2f, sync = %.2f, walk = %.3f, inject = %.2f (%.1f rows)",
+                t_dft_decode_us / 1000.0 / n, t_dft_sync_us / 1000.0 / n, t_dft_walk_us / 1000.0 / n,
+                t_inject_us / 1000.0 / n, (double) n_inject_rows / n);
     }
 };
 
@@ -3588,6 +3616,124 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+// wall time of a step by verify batch size (draft tokens + 1), measured between the API calls
+// only steps of a single sequence with one target decode are recorded
+// a step with a checkpoint restore and a replay only returns its verify time
+struct common_speculative_step_clock {
+    // draft, target decode, drafter process(), verify sampling, output until the next draft
+    enum phase { PH_DRAFT, PH_DECODE, PH_PROCESS, PH_SAMPLE, PH_POST, PH_COUNT };
+
+    static constexpr int32_t n_width_max = 96;
+
+    struct width_stats {
+        uint32_t n = 0;
+        double   sum_us[PH_COUNT] = {};
+        std::vector<float> verify_ms; // decode .. post, only kept with LLAMA_SPEC_PROF
+    };
+
+    bool prof       = false;
+    bool prof_steps = false; // LLAMA_SPEC_PROF=2: one log line per step
+
+    width_stats stats[n_width_max + 1];
+
+    // the open step
+    bool         open        = false;
+    llama_seq_id seq_id      = -1;
+    int32_t      width       = 0;
+    int32_t      n_process   = 0;
+    int32_t      n_tokens    = 0;
+    int64_t      t_draft_beg = 0;
+    int64_t      t_draft_end = 0;
+    int64_t      t_proc_beg  = 0;
+    int64_t      t_proc_end  = 0;
+    int64_t      t_accept    = 0;
+    int32_t      n_accepted  = 0;
+
+    common_speculative_step_clock() {
+        const char * v = std::getenv("LLAMA_SPEC_PROF");
+        prof       = v != nullptr && v[0] != '\0' && v[0] != '0';
+        prof_steps = prof && std::atoi(v) >= 2;
+    }
+
+    void reset() {
+        open = false;
+    }
+
+    // closes the open step at the start of the next draft of seq_id_next (-1: not a single sequence)
+    // returns the verify time [ms] of the closed step and its width, or 0
+    float close(llama_seq_id seq_id_next, int64_t t_now, int32_t & width_out) {
+        float t_verify_ms = 0.0f;
+        const bool valid = open && seq_id_next == seq_id && n_tokens == width && width <= n_width_max;
+        if (valid && n_process == 2) {
+            // checkpoint restore and replay: the time of both decodes belongs to this batch size
+            t_verify_ms = (float) (t_now - t_draft_end) / 1000.0f;
+            width_out   = width;
+        }
+        if (valid && n_process == 1) {
+            auto & st = stats[width];
+            const int64_t t_smp = t_accept > t_proc_end ? t_accept : t_proc_end;
+            st.n++;
+            st.sum_us[PH_DRAFT]   += (double) (t_draft_end - t_draft_beg);
+            st.sum_us[PH_DECODE]  += (double) (t_proc_beg  - t_draft_end);
+            st.sum_us[PH_PROCESS] += (double) (t_proc_end  - t_proc_beg);
+            st.sum_us[PH_SAMPLE]  += (double) (t_smp       - t_proc_end);
+            st.sum_us[PH_POST]    += (double) (t_now       - t_smp);
+
+            t_verify_ms = (float) (t_now - t_draft_end) / 1000.0f;
+            width_out   = width;
+            if (prof && st.verify_ms.size() < 8192) {
+                st.verify_ms.push_back(t_verify_ms);
+            }
+            if (prof_steps) {
+                LOG_INF("spec step: w=%d acc=%d draft=%.2f decode=%.2f process=%.2f sample=%.2f post=%.2f\n",
+                        width, n_accepted,
+                        (t_draft_end - t_draft_beg) / 1000.0, (t_proc_beg - t_draft_end) / 1000.0,
+                        (t_proc_end - t_proc_beg) / 1000.0, (t_smp - t_proc_end) / 1000.0, (t_now - t_smp) / 1000.0);
+            }
+        }
+        open = false;
+        return t_verify_ms;
+    }
+
+    void start(llama_seq_id seq_id_cur, int32_t n_draft, int64_t t_beg, int64_t t_end) {
+        open        = seq_id_cur >= 0;
+        seq_id      = seq_id_cur;
+        width       = n_draft + 1;
+        n_process   = 0;
+        n_tokens    = 0;
+        t_draft_beg = t_beg;
+        t_draft_end = t_end;
+        t_proc_beg  = t_end;
+        t_proc_end  = t_end;
+        t_accept    = 0;
+        n_accepted  = 0;
+    }
+
+    void print() const {
+        if (!prof) {
+            return;
+        }
+        LOG_INF("spec step clock [ms]: %5s %6s %8s %8s %8s %8s %8s | %8s %8s %8s\n",
+                "width", "steps", "draft", "decode", "process", "sample", "post", "verify", "median", "min");
+        for (int32_t w = 1; w <= n_width_max; ++w) {
+            const auto & st = stats[w];
+            if (st.n == 0) {
+                continue;
+            }
+            double mean[PH_COUNT];
+            for (int p = 0; p < PH_COUNT; ++p) {
+                mean[p] = st.sum_us[p] / 1000.0 / st.n;
+            }
+            std::vector<float> v = st.verify_ms;
+            std::sort(v.begin(), v.end());
+            LOG_INF("spec step clock [ms]: %5d %6u %8.2f %8.2f %8.2f %8.2f %8.2f | %8.2f %8.2f %8.2f\n",
+                    w, st.n, mean[PH_DRAFT], mean[PH_DECODE], mean[PH_PROCESS], mean[PH_SAMPLE], mean[PH_POST],
+                    mean[PH_DECODE] + mean[PH_PROCESS] + mean[PH_SAMPLE] + mean[PH_POST],
+                    v.empty() ? 0.0 : (double) v[v.size() / 2], v.empty() ? 0.0 : (double) v.front());
+        }
+    }
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -3598,6 +3744,8 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    common_speculative_step_clock clock;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -4199,6 +4347,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .clock       = */ {},
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
@@ -4251,6 +4400,8 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         return;
     }
 
+    spec->clock.reset();
+
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
@@ -4265,8 +4416,23 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
         return result;
     }
 
+    auto & clock = spec->clock;
+    // the phases are those of the first target decode of the step
+    const bool first = clock.open && clock.n_process == 0;
+    if (first) {
+        clock.t_proc_beg = ggml_time_us();
+    }
+
     for (auto & impl : spec->impls) {
         result = result && impl->process(batch);
+    }
+
+    if (clock.open) {
+        if (first) {
+            clock.t_proc_end = ggml_time_us();
+            clock.n_tokens   = batch.size();
+        }
+        clock.n_process++;
     }
 
     return result;
@@ -4279,20 +4445,34 @@ void common_speculative_draft(common_speculative * spec) {
 
     auto & dparams = spec->dparams;
 
+    const int64_t t_draft_beg = ggml_time_us();
+
+    // the drafting sequence when there is exactly one
+    llama_seq_id seq_single = -1;
     {
         int n_drafting = 0;
 
-        for (auto & dp : dparams) {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
             GGML_ASSERT(!dp.drafting || dp.result->empty());
 
             if (dp.drafting) {
                 n_drafting++;
+                seq_single = seq_id;
             }
         }
 
         if (n_drafting == 0) {
             return;
         }
+        if (n_drafting > 1) {
+            seq_single = -1;
+        }
+    }
+
+    {
+        int32_t width = 0;
+        spec->clock.close(seq_single, t_draft_beg, width);
     }
 
     for (auto & impl : spec->impls) {
@@ -4360,9 +4540,17 @@ void common_speculative_draft(common_speculative * spec) {
             dp.drafting = false;
         }
     }
+
+    spec->clock.start(seq_single, seq_single >= 0 ? (int32_t) dparams[seq_single].result->size() : 0,
+            t_draft_beg, ggml_time_us());
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+    if (spec->clock.open && spec->clock.seq_id == seq_id) {
+        spec->clock.t_accept   = ggml_time_us();
+        spec->clock.n_accepted = n_accepted;
+    }
+
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
     if (impl == nullptr) {
@@ -4485,4 +4673,6 @@ void common_speculative_print_stats(const common_speculative * spec) {
                     impl->stats_extra().c_str());
         }
     }
+
+    spec->clock.print();
 }
