@@ -317,6 +317,16 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
+    // active scheduler for the currently built/allocated graph (primary sched or a cached per-width slot)
+    ggml_backend_sched_t sched_active() const {
+        return sched_cur ? sched_cur : sched.get();
+    }
+
+    // per-width reusable graph + allocator cache helpers
+    bool graph_cache_enabled() const;
+    void graph_cache_reset();
+    void graph_cache_clear();
+
     // share the compute buffers of ctx_partner when both contexts use the same backends
     void sched_share_with_other();
 
@@ -413,6 +423,9 @@ private:
 
     ggml_backend_sched_ptr sched;
 
+    // non-owning pointer to whichever scheduler owns the currently active graph (primary sched or a graph_cache slot)
+    ggml_backend_sched_t sched_cur = nullptr;
+
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_partner = nullptr;
 
@@ -471,6 +484,56 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // bounded per-width graph + scheduler/allocator cache (shares compute buffers with primary sched)
+    // declared after backends/sched/gf_res_prev so cached slot schedulers are destroyed before them
+    struct graph_cache_key {
+        uint32_t       n_tokens     = 0;
+        uint32_t       n_outputs    = 0;
+        uint32_t       n_seqs       = 0;
+        uint32_t       n_seq_tokens = 0;
+        uint32_t       n_seqs_unq   = 0;
+        llm_graph_type gtype        = LLM_GRAPH_TYPE_DEFAULT;
+        bool           equal_seqs   = false;
+        bool           is_mixed     = false;
+        bool           has_token    = false;
+        bool           has_embd     = false;
+        bool           has_embd_row = false;
+        bool           has_state    = false;
+        bool           causal_attn  = false;
+        int32_t        nextn_offset = 0;
+
+        bool operator==(const graph_cache_key & o) const {
+            return n_tokens     == o.n_tokens &&
+                   n_outputs    == o.n_outputs &&
+                   n_seqs       == o.n_seqs &&
+                   n_seq_tokens == o.n_seq_tokens &&
+                   n_seqs_unq   == o.n_seqs_unq &&
+                   gtype        == o.gtype &&
+                   equal_seqs   == o.equal_seqs &&
+                   is_mixed     == o.is_mixed &&
+                   has_token    == o.has_token &&
+                   has_embd     == o.has_embd &&
+                   has_embd_row == o.has_embd_row &&
+                   has_state    == o.has_state &&
+                   causal_attn  == o.causal_attn &&
+                   nextn_offset == o.nextn_offset;
+        }
+    };
+
+    struct graph_cache_slot {
+        graph_cache_key        key;
+        ggml_backend_sched_ptr sched_owned; // nullptr for slot 0 (uses primary sched)
+        llm_graph_result_ptr   res_owned;   // nullptr for slots 0..1 (reuse gf_res_prev[0..1])
+        llm_graph_result *     res       = nullptr;
+        bool                   valid     = false;
+        uint64_t               last_used = 0;
+    };
+
+    std::vector<graph_cache_slot> graph_cache;
+    uint64_t                      graph_cache_tick       = 0;
+    size_t                        graph_cache_max_slots  = 10; // env: LLAMA_GRAPH_CACHE_SIZE (0/1 disables multi-slot)
+    size_t                        graph_cache_slot_nodes = 0;  // observed (n_nodes + n_leafs) from sched_reserve()
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
