@@ -1433,9 +1433,20 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // so CPU encoding stays strictly ahead of GPU execution while eliminating ~19-25 inter-CB bubbles and redundant
         // ggml_metal_op_init work. opt out via GGML_METAL_N_NODES_CHUNK.
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
+            bool safe_chunk = ctx->use_safe_chunk;
+            if (ctx->n_nodes_chunk <= 0 && !safe_chunk && gf->n_nodes > 512) {
+                for (int i = 0; i < gf->n_nodes; ++i) {
+                    const struct ggml_tensor * node = gf->nodes[i];
+                    if ((node->op == GGML_OP_MUL_MAT    && node->ne[1] >= 128) ||
+                        (node->op == GGML_OP_MUL_MAT_ID && node->ne[2] >= 128)) {
+                        safe_chunk = true;
+                        break;
+                    }
+                }
+            }
             const int fixed_chunk = ctx->n_nodes_chunk > 0
                 ? ctx->n_nodes_chunk
-                : (ctx->use_safe_chunk && gf->n_nodes > 512 ? 256 : 0);
+                : (safe_chunk && gf->n_nodes > 512 ? 256 : 0);
             const int max_cbs     = (fixed_chunk > 0 || gf->n_nodes <= 512) ? 1 : ctx->adaptive_cbs;
             int       chunk_sz    = ctx->adaptive_head;
 
