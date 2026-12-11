@@ -54,6 +54,10 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_RMS_NORM_GATED,        // RMS_NORM + MUL(w) + UNARY(sigmoid/silu, z) + MUL
     GGML_METAL_FUSION_SIGMOID_MUL,           // UNARY(sigmoid) + MUL
     GGML_METAL_FUSION_SIGMOID_MUL_ADD,       // UNARY(sigmoid) + MUL + ADD
+    GGML_METAL_FUSION_MUL_MAT_SWIGLU,        // MUL_MAT (gate) + MUL_MAT (up) + GLU (swiglu)
+    GGML_METAL_FUSION_MUL_MAT_GATED,         // MUL_MAT (down) + MUL_MAT (1-row gate) + UNARY(sigmoid) + MUL
+    GGML_METAL_FUSION_HC_UP_PRE,             // SCALE + UNARY(silu) + MUL_MAT (w_up) + DSV4_HC_PRE
+    GGML_METAL_FUSION_TOP_K_ROWS_PAIR,       // CUSTOM(top_k_rows I32) + CUSTOM(top_k_rows F16/F32)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

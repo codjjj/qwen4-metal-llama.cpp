@@ -1487,7 +1487,37 @@ typedef struct {
     uint64_t nbe1;
     uint64_t nbe2;
     uint64_t nbe3;
+    uint64_t nbm1;
+    uint64_t nbm2;
+    uint64_t nbm3;
 } ggml_metal_kargs_top_k_rows;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  n_embd;
+    int32_t  ne11;
+    uint64_t nb01;
+    uint64_t nb11;
+    uint64_t nb_x0;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_d0;
+    uint64_t nb_d1;
+    float    scale_in;
+    float    scale_out;
+} ggml_metal_kargs_mul_mv_hc_pre;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne11;
+    int32_t  ne_g0;
+    int32_t  wg_type; // 0=f32, 1=f16, 4=q4_K, 5=q5_K, 6=q6_K
+    uint64_t nb01;
+    uint64_t nb11;
+    uint64_t nbg11;
+    uint64_t nbd1;
+} ggml_metal_kargs_mul_mv_gated;
 
 typedef struct {
     int32_t  n_tokens;

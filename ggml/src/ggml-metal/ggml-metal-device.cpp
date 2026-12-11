@@ -612,6 +612,37 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows(
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows_pair(
+        ggml_metal_library_t lib,
+        const ggml_tensor * op_mask,
+        bool    grouped,
+        bool    has_score,
+        bool    has_blocks,
+        bool    has_extra) {
+    GGML_ASSERT(op_mask->op == GGML_OP_CUSTOM);
+
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_top_k_rows%s_pair_%s", grouped ? "_grouped" : "", ggml_type_name(op_mask->type));
+    snprintf(name, 256, "%s_sc=%d_bl=%d_ex=%d", base, has_score ? 1 : 0, has_blocks ? 1 : 0, has_extra ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_bool(cv, has_score,  FC_TOP_K_ROWS + 0);
+        ggml_metal_cv_set_bool(cv, has_blocks, FC_TOP_K_ROWS + 1);
+        ggml_metal_cv_set_bool(cv, has_extra,  FC_TOP_K_ROWS + 2);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_metal_library_t lib, const ggml_tensor * op, bool post_gated) {
     char name[256];
     const char * base = nullptr;
@@ -1065,6 +1096,187 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
     res.nr0 = GGML_METAL_MMA_TILE*nt;
     res.nr1 = GGML_METAL_MMA_TILE*rt;
 
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_hc_pre(
+        ggml_metal_library_t lib,
+        const ggml_tensor * w_up,
+        int64_t ne11) {
+    char base[256];
+    char name[256];
+
+    const ggml_type tsrc0 = w_up->type;
+    const int       ne00  = (int) w_up->ne[0];
+
+    if (ne11 == 1) {
+        const int nsg = 2;
+        snprintf(base, 256, "kernel_mul_mv1_hc_pre_%s_f32", ggml_type_name(tsrc0));
+        snprintf(name, 256, "%s_nsg=%d", base, nsg);
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+        if (!res.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_int16(cv, (int16_t) nsg, FC_MUL_MV_MMA + 0);
+            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+            ggml_metal_cv_free(cv);
+        }
+
+        res.nsg  = nsg;
+        res.nr0  = nsg * 2;
+        res.nr1  = 1;
+        res.smem = ne00 == 256 ? 16 : GGML_PAD((size_t) ne00 * sizeof(float), 16);
+        return res;
+    }
+
+    const int rt      = ne11 <= 8 ? 1 : 2;
+    const int n_steps = ne00 / 64;
+    int nsg = ggml_metal_halve_to_limit(8, n_steps);
+    while (nsg > 1 && (size_t) nsg * 4 * rt * 64 * sizeof(float) > GGML_METAL_MMA_SMEM_MAX) {
+        nsg /= 2;
+    }
+
+    auto compile_for_nsg = [&](int cur_nsg) {
+        snprintf(base, 256, "kernel_mul_mv_mma_hc_pre_%s_f32_rt%d", ggml_type_name(tsrc0), rt);
+        snprintf(name, 256, "%s_nsg=%d_ne00=%d", base, cur_nsg, ne00);
+
+        ggml_metal_pipeline_with_params p = ggml_metal_library_get_pipeline(lib, name);
+        if (!p.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_int16(cv, (int16_t) cur_nsg, FC_MUL_MV_MMA + 0);
+            ggml_metal_cv_set_int32(cv, ne00,              FC_MUL_MV_MMA + 4);
+            p = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+            ggml_metal_cv_free(cv);
+        }
+        p.nsg  = cur_nsg;
+        p.nr0  = GGML_METAL_MMA_TILE;
+        p.nr1  = GGML_METAL_MMA_TILE * rt;
+        p.smem = (size_t) cur_nsg * 4 * rt * 64 * sizeof(float);
+        return p;
+    };
+
+    auto res = compile_for_nsg(nsg);
+    while (nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(res) < nsg * 32) {
+        nsg /= 2;
+        res = compile_for_nsg(nsg);
+    }
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_swiglu(
+        ggml_metal_library_t lib,
+        const ggml_tensor * w_gate,
+        int64_t ne11) {
+    char base[256];
+    char name[256];
+
+    const ggml_type tsrc0 = w_gate->type;
+    const int       ne00  = (int) w_gate->ne[0];
+    const int64_t   ne01  = w_gate->ne[1];
+
+    if (ne11 == 1) {
+        const int nsg = 2;
+        snprintf(base, 256, "kernel_mul_mv1_swiglu_%s_f32", ggml_type_name(tsrc0));
+        snprintf(name, 256, "%s_nsg=%d", base, nsg);
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+        if (!res.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_int16(cv, (int16_t) nsg, FC_MUL_MV_MMA + 0);
+            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+            ggml_metal_cv_free(cv);
+        }
+
+        res.nsg  = nsg;
+        res.nr0  = nsg * 2;
+        res.nr1  = 1;
+        res.smem = 0;
+        return res;
+    }
+
+    const int rt      = ne11 <= 8 ? 1 : 2;
+    const int nt      = ne01 >= 2048 ? 2 : 1;
+    const int n_steps = ne00 / 64;
+    int nsg = ggml_metal_halve_to_limit(ne01 <= 1024 ? 8 : 8, n_steps);
+    while (nsg > 1 && (size_t) 2 * nsg * nt * rt * 64 * sizeof(float) > GGML_METAL_MMA_SMEM_MAX) {
+        nsg /= 2;
+    }
+
+    auto compile_for_nsg = [&](int cur_nsg) {
+        snprintf(base, 256, "kernel_mul_mv_mma_swiglu_%s_f32_nt%d_rt%d", ggml_type_name(tsrc0), nt, rt);
+        snprintf(name, 256, "%s_nsg=%d_ne00=%d", base, cur_nsg, ne00);
+
+        ggml_metal_pipeline_with_params p = ggml_metal_library_get_pipeline(lib, name);
+        if (!p.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_int16(cv, (int16_t) cur_nsg, FC_MUL_MV_MMA + 0);
+            ggml_metal_cv_set_int16(cv, 1,                 FC_MUL_MV_MMA + 1);
+            ggml_metal_cv_set_int16(cv, 1,                 FC_MUL_MV_MMA + 2);
+            ggml_metal_cv_set_int16(cv, 1,                 FC_MUL_MV_MMA + 3);
+            ggml_metal_cv_set_int32(cv, ne00,              FC_MUL_MV_MMA + 4);
+            p = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+            ggml_metal_cv_free(cv);
+        }
+        p.nsg  = cur_nsg;
+        p.nr0  = GGML_METAL_MMA_TILE * nt;
+        p.nr1  = GGML_METAL_MMA_TILE * rt;
+        p.smem = (size_t) 2 * cur_nsg * nt * rt * 64 * sizeof(float);
+        return p;
+    };
+
+    auto res = compile_for_nsg(nsg);
+    while (nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(res) < nsg * 32) {
+        nsg /= 2;
+        res = compile_for_nsg(nsg);
+    }
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_gated(
+        ggml_metal_library_t lib,
+        const ggml_tensor * w_down,
+        int64_t ne11) {
+    char base[256];
+    char name[256];
+
+    const ggml_type tsrc0 = w_down->type;
+    const int       ne00  = (int) w_down->ne[0];
+    const int64_t   ne01  = w_down->ne[1];
+
+    GGML_ASSERT(ne11 >= 2);
+
+    const int rt      = ne11 <= 8 ? 1 : 2;
+    const int nt      = ne01 >= 4096 ? 4 : 2;
+    const int n_steps = ne00 / 64;
+    int nsg = ggml_metal_halve_to_limit(8, n_steps);
+    while (nsg > 1 && (size_t) nsg * nt * rt * 64 * sizeof(float) + 64 > GGML_METAL_MMA_SMEM_MAX) {
+        nsg /= 2;
+    }
+
+    auto compile_for_nsg = [&](int cur_nsg) {
+        snprintf(base, 256, "kernel_mul_mv_mma_gated_%s_f32_nt%d_rt%d", ggml_type_name(tsrc0), nt, rt);
+        snprintf(name, 256, "%s_nsg=%d_ne00=%d", base, cur_nsg, ne00);
+
+        ggml_metal_pipeline_with_params p = ggml_metal_library_get_pipeline(lib, name);
+        if (!p.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_int16(cv, (int16_t) cur_nsg, FC_MUL_MV_MMA + 0);
+            ggml_metal_cv_set_int32(cv, ne00,              FC_MUL_MV_MMA + 4);
+            p = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+            ggml_metal_cv_free(cv);
+        }
+        p.nsg  = cur_nsg;
+        p.nr0  = GGML_METAL_MMA_TILE * nt;
+        p.nr1  = GGML_METAL_MMA_TILE * rt;
+        p.smem = (size_t) cur_nsg * nt * rt * 64 * sizeof(float) + 64;
+        return p;
+    };
+
+    auto res = compile_for_nsg(nsg);
+    while (nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(res) < nsg * 32) {
+        nsg /= 2;
+        res = compile_for_nsg(nsg);
+    }
     return res;
 }
 
