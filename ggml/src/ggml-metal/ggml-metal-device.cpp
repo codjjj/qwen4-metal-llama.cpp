@@ -1367,6 +1367,88 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     return res;
 }
 
+static void ggml_metal_iq_mv_params(enum ggml_type tsrc0, int64_t ne00, int64_t ne01, int64_t n_mats, int & nsg, int & nr0, size_t & smem, bool & split, int16_t & nxpsg) {
+    const int nb32 = (int)(ne00 / 32);
+    split = (nb32 < 32 && (32 % nb32) == 0);
+    nxpsg = split ? (int16_t) nb32 : 32;
+
+    const int64_t total_rows = ne01 * (n_mats > 0 ? n_mats : 1);
+
+    switch (tsrc0) {
+        case GGML_TYPE_IQ2_XS:
+            smem = 1024 * 8; // 512 * 2 * sizeof(half4) = 8192 bytes
+            if (!split) {
+                if (total_rows >= 2048 && ne01 >= 256) {
+                    nsg = 8;
+                    nr0 = 4; // 32 rows/TG, th_max=768 -> 3 TGs/core on Apple7
+                } else {
+                    nsg = 4;
+                    nr0 = 4;
+                }
+            } else if (nxpsg == 16) {
+                if (ne01 >= 1024 && total_rows >= 4096) {
+                    nsg = 8;
+                    nr0 = 16;
+                } else {
+                    nsg = 4;
+                    nr0 = 8;
+                }
+            } else {
+                nsg = 4;
+                nr0 = 8;
+            }
+            break;
+        case GGML_TYPE_IQ2_S:
+            smem = 2048 * 8; // 1024 * 2 * sizeof(half4) = 16384 bytes
+            if (!split) {
+                if (total_rows >= 2048 && ne01 >= 256) {
+                    nsg = 8;
+                    nr0 = 8;
+                } else {
+                    nsg = 8;
+                    nr0 = 4;
+                }
+            } else if (nxpsg == 16) {
+                if (ne01 >= 1024 && total_rows >= 4096) {
+                    nsg = 8;
+                    nr0 = 32;
+                } else {
+                    nsg = 8;
+                    nr0 = 8;
+                }
+            } else {
+                nsg = 8;
+                nr0 = 8;
+            }
+            break;
+        case GGML_TYPE_IQ3_XXS:
+            smem = 256 * 8; // 256 * sizeof(half4) = 2048 bytes
+            if (!split) {
+                if (total_rows >= 2048 && ne01 >= 256) {
+                    nsg = 4;
+                    nr0 = 8;
+                } else {
+                    nsg = 4;
+                    nr0 = 4;
+                }
+            } else if (nxpsg == 16) {
+                if (ne01 >= 1024 && total_rows >= 4096) {
+                    nsg = 4;
+                    nr0 = 16;
+                } else {
+                    nsg = 4;
+                    nr0 = 8;
+                }
+            } else {
+                nsg = 4;
+                nr0 = 8;
+            }
+            break;
+        default:
+            GGML_ABORT("unsupported IQ type");
+    }
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -1508,28 +1590,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 }
             } break;
         case GGML_TYPE_IQ2_XS:
-            {
-                nsg = N_SG_IQ2_XS;
-                nr0 = N_R0_IQ2_XS;
-                smem = 512*8;
-
-                const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
-                    nr0 = N_R0_IQ2_XS_SPLIT;
-                    split = true;
-                }
-            } break;
         case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ2_S:
             {
-                nsg = N_SG_IQ3_XXS;
-                nr0 = N_R0_IQ3_XXS;
-                smem = 256*4;
-
-                const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
-                    nr0 = N_R0_IQ3_XXS_SPLIT;
-                    split = true;
-                }
+                int16_t nxpsg_iq = 32;
+                ggml_metal_iq_mv_params(tsrc0, ne00, ne01, (int64_t) ne11 * ne12 * ne13, nsg, nr0, smem, split, nxpsg_iq);
             } break;
         case GGML_TYPE_IQ3_S:
             {
@@ -1540,19 +1605,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 const int nb32 = ne00/32;
                 if (nb32 < 32 && (32 % nb32) == 0) {
                     nr0 = N_R0_IQ3_S_SPLIT;
-                    split = true;
-                }
-            } break;
-        case GGML_TYPE_IQ2_S:
-            {
-                nsg = N_SG_IQ2_S;
-                nr0 = N_R0_IQ2_S;
-                smem = 1024*8;
-
-                const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
-                    nsg = N_SG_IQ2_S_SPLIT;
-                    nr0 = N_R0_IQ2_S_SPLIT;
                     split = true;
                 }
             } break;
@@ -1925,28 +1977,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 }
             } break;
         case GGML_TYPE_IQ2_XS:
-            {
-                nsg = N_SG_IQ2_XS;
-                nr0 = N_R0_IQ2_XS;
-                smem = 512*8;
-
-                const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
-                    nr0 = N_R0_IQ2_XS_SPLIT;
-                    split = true;
-                }
-            } break;
         case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ2_S:
             {
-                nsg = N_SG_IQ3_XXS;
-                nr0 = N_R0_IQ3_XXS;
-                smem = 256*4;
-
-                const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
-                    nr0 = N_R0_IQ3_XXS_SPLIT;
-                    split = true;
-                }
+                int16_t nxpsg_iq = 32;
+                ggml_metal_iq_mv_params(tsrc0, ne00, ne01, op->src[2]->ne[0] * op->src[2]->ne[1], nsg, nr0, smem, split, nxpsg_iq);
             } break;
         case GGML_TYPE_IQ3_S:
             {
@@ -1957,19 +1992,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 const int nb32 = ne00/32;
                 if (nb32 < 32 && (32 % nb32) == 0) {
                     nr0 = N_R0_IQ3_S_SPLIT;
-                    split = true;
-                }
-            } break;
-        case GGML_TYPE_IQ2_S:
-            {
-                nsg = N_SG_IQ2_S;
-                nr0 = N_R0_IQ2_S;
-                smem = 1024*8;
-
-                const int nb32 = ne00/32;
-                if (nb32 < 32 && (32 % nb32) == 0) {
-                    nsg = N_SG_IQ2_S_SPLIT;
-                    nr0 = N_R0_IQ2_S_SPLIT;
                     split = true;
                 }
             } break;
@@ -2051,32 +2073,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     return res;
 }
 
-static void ggml_metal_iq_mv_params(enum ggml_type tsrc0, int64_t ne00, int & nsg, int & nr0, size_t & smem, bool & split, int16_t & nxpsg) {
-    const int nb32 = (int)(ne00 / 32);
-    split = (nb32 < 32 && (32 % nb32) == 0);
-    nxpsg = split ? (int16_t) nb32 : 32;
-
-    switch (tsrc0) {
-        case GGML_TYPE_IQ2_XS:
-            nsg  = N_SG_IQ2_XS;
-            nr0  = split ? N_R0_IQ2_XS_SPLIT : N_R0_IQ2_XS;
-            smem = 512 * 8;
-            break;
-        case GGML_TYPE_IQ2_S:
-            nsg  = split ? N_SG_IQ2_S_SPLIT : N_SG_IQ2_S;
-            nr0  = split ? N_R0_IQ2_S_SPLIT : N_R0_IQ2_S;
-            smem = 1024 * 8;
-            break;
-        case GGML_TYPE_IQ3_XXS:
-            nsg  = N_SG_IQ3_XXS;
-            nr0  = split ? N_R0_IQ3_XXS_SPLIT : N_R0_IQ3_XXS;
-            smem = 256 * 4;
-            break;
-        default:
-            GGML_ABORT("unsupported IQ type");
-    }
-}
-
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_swiglu(ggml_metal_library_t lib, const ggml_tensor * op) {
     char base[256];
     char name[256];
@@ -2084,13 +2080,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_swiglu
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
     const int64_t   ne00  = op->src[0]->ne[0];
+    const int64_t   ne01  = op->src[0]->ne[1];
+    const int64_t   n_mat = op->src[2]->ne[0] * op->src[2]->ne[1];
 
     int     nsg   = 4;
     int     nr0   = 4;
     size_t  smem  = 0;
     bool    split = false;
     int16_t nxpsg = 32;
-    ggml_metal_iq_mv_params(tsrc0, ne00, nsg, nr0, smem, split, nxpsg);
+    ggml_metal_iq_mv_params(tsrc0, ne00, ne01, n_mat, nsg, nr0, smem, split, nxpsg);
 
     snprintf(base, 256, "kernel_mul_mv_id_swiglu_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
     snprintf(name, 256, "%s_nsg=%d_split=%d_nx=%d", base, nsg, split, nxpsg);
@@ -2126,13 +2124,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_iq_sin
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
     const int64_t   ne00  = op->src[0]->ne[0];
+    const int64_t   ne01  = op->src[0]->ne[1];
+    const int64_t   n_mat = op->src[2]->ne[0] * op->src[2]->ne[1];
 
     int     nsg   = 4;
     int     nr0   = 4;
     size_t  smem  = 0;
     bool    split = false;
     int16_t nxpsg = 32;
-    ggml_metal_iq_mv_params(tsrc0, ne00, nsg, nr0, smem, split, nxpsg);
+    ggml_metal_iq_mv_params(tsrc0, ne00, ne01, n_mat, nsg, nr0, smem, split, nxpsg);
 
     snprintf(base, 256, "kernel_mul_mv_id_iq_single%s_%s_%s",
              fused ? "_swiglu" : "", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
