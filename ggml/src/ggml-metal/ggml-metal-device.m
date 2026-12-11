@@ -1688,10 +1688,55 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
     }
 }
 
+static bool ggml_metal_name_ends_with_m(const struct ggml_tensor * t, const char * sfx) {
+    if (!t || !t->name[0]) {
+        return false;
+    }
+    const size_t nlen = strlen(t->name);
+    const size_t slen = strlen(sfx);
+    return nlen >= slen && memcmp(t->name + nlen - slen, sfx, slen) == 0;
+}
+
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
     const bool has_bfloat              = dev->props.has_bfloat;
+
+    // Fail-closed guard for LLAMA_REPACK_HC_Q5K tile4_q5_K tensors (.q5kp4_dn / .q5kp4_up):
+    // never allow silent CPU offload or unsupported op/dtype dispatch on transposed Q5_K layouts.
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        const struct ggml_tensor * s = op->src[i];
+        if (!s) {
+            continue;
+        }
+        const bool is_dn = ggml_metal_name_ends_with_m(s, ".q5kp4_dn");
+        const bool is_up = ggml_metal_name_ends_with_m(s, ".q5kp4_up");
+        if (is_dn || is_up) {
+            const bool valid_mm =
+                i == 0 &&
+                op->op == GGML_OP_MUL_MAT &&
+                s->type == GGML_TYPE_Q5_K &&
+                op->src[1] != NULL &&
+                op->src[1]->type == GGML_TYPE_F32 &&
+                op->type == GGML_TYPE_F32 &&
+                !ggml_is_transposed(s) &&
+                !ggml_is_transposed(op->src[1]) &&
+                s->nb[0] == ggml_type_size(GGML_TYPE_Q5_K) &&
+                s->ne[0] % 256 == 0 &&
+                s->ne[1] % 4 == 0 &&
+                s->ne[2] == 1 && s->ne[3] == 1 &&
+                (!is_up || s->ne[0] == 256) &&
+                op->src[1]->nb[0] == sizeof(float) &&
+                (op->src[1]->ne[1] == 1 || (has_simdgroup_mm && op->src[1]->nb[1] % 16 == 0)) &&
+                ggml_get_src_scale(op, 0) == NULL &&
+                has_simdgroup_reduction;
+            if (!valid_mm) {
+                GGML_ABORT("%s: unsupported op/layout for tile4_q5_K tensor '%s' (op=%s, src_idx=%d)",
+                           __func__, s->name, ggml_op_name(op->op), i);
+            }
+            return true;
+        }
+    }
 
     if (!has_bfloat) {
         if (op->type == GGML_TYPE_BF16) {

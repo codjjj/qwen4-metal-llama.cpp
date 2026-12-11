@@ -893,6 +893,27 @@ static int ggml_metal_op_sigmoid_mul_add_impl(
         const ggml_metal_fusion * fusion,
         int                       n_fuse);
 
+static bool ggml_metal_op_name_ends_with(const ggml_tensor * t, const char * sfx) {
+    if (!t || !t->name[0]) {
+        return false;
+    }
+    const size_t nlen = std::strlen(t->name);
+    const size_t slen = std::strlen(sfx);
+    return nlen >= slen && std::memcmp(t->name + nlen - slen, sfx, slen) == 0;
+}
+
+static bool ggml_metal_op_is_q5kp4_dn(const ggml_tensor * t) {
+    return ggml_metal_op_name_ends_with(t, ".q5kp4_dn");
+}
+
+static bool ggml_metal_op_is_q5kp4_up(const ggml_tensor * t) {
+    return ggml_metal_op_name_ends_with(t, ".q5kp4_up");
+}
+
+static bool ggml_metal_op_is_q5kp4(const ggml_tensor * t) {
+    return ggml_metal_op_is_q5kp4_dn(t) || ggml_metal_op_is_q5kp4_up(t);
+}
+
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op   = ctx->node(idx);
     ggml_tensor * src0 = op->src[0];
@@ -970,6 +991,15 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
                 const ggml_tensor * w_up   = mm->src[0];
                 const ggml_tensor * xn     = hc_pre->src[0];
                 const int64_t       ne11   = xn->ne[2];
+                if (ggml_metal_op_is_q5kp4_dn(w_up)) {
+                    GGML_ABORT("%s: .q5kp4_dn tensor '%s' reached HC_UP_PRE", __func__, w_up->name);
+                }
+                if (ggml_metal_op_is_q5kp4_up(w_up)) {
+                    if (w_up->type != GGML_TYPE_Q5_K || w_up->ne[0] != 256 || xn->ne[1] != 4 ||
+                        (ne11 > 1 && !props_dev->has_simdgroup_mm)) {
+                        GGML_ABORT("%s: unsupported HC_UP_PRE shape/device for .q5kp4_up tensor '%s'", __func__, w_up->name);
+                    }
+                }
                 if (ne11 == 1 || props_dev->has_simdgroup_mm) {
                     ggml_metal_library_t lib = ctx->lib;
                     ggml_metal_encoder_t enc = ctx->enc;
@@ -3524,25 +3554,30 @@ static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor *
 
 static int ggml_metal_op_q1_0_fast(ggml_metal_op_t ctx, int idx);
 
-static bool ggml_metal_op_name_ends_with(const ggml_tensor * t, const char * sfx) {
-    if (!t || !t->name[0]) {
-        return false;
-    }
-    const size_t nlen = std::strlen(t->name);
-    const size_t slen = std::strlen(sfx);
-    return nlen >= slen && std::memcmp(t->name + nlen - slen, sfx, slen) == 0;
-}
-
 static int ggml_metal_op_mul_mat_q5kp4(ggml_metal_op_t ctx, int idx, bool is_up) {
     ggml_tensor * op = ctx->node(idx);
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
 
-    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
-    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
-    GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
-    GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
-    GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, src0, ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, src0, nb);
+    GGML_TENSOR_LOCALS( int32_t, ne1, src1, ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb1, src1, nb);
+    GGML_TENSOR_LOCALS( int32_t, ne,  op,   ne);
+
+    if (src0->type != GGML_TYPE_Q5_K || src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+        ggml_is_transposed(src0) || ggml_is_transposed(src1) ||
+        nb00 != ggml_type_size(GGML_TYPE_Q5_K) ||
+        ne00 % 256 != 0 || ne01 % 4 != 0 || ne02 != 1 || ne03 != 1 ||
+        (is_up && ne00 != 256) ||
+        nb10 != sizeof(float) || (ne11 > 1 && (!props_dev->has_simdgroup_mm || nb11 % 16 != 0)) ||
+        ggml_get_src_scale(op, 0) != nullptr) {
+        GGML_ABORT("%s: unsupported MUL_MAT configuration for tile4_q5_K tensor '%s'", __func__, src0->name);
+    }
 
     const int16_t r2 = (int16_t) (ne12 / ne02);
     const int16_t r3 = (int16_t) (ne13 / ne03);
@@ -3598,13 +3633,13 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
 
-    if (op->src[0]->type == GGML_TYPE_Q5_K && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) {
-        if (ggml_metal_op_name_ends_with(op->src[0], ".q5kp4_dn")) {
-            return ggml_metal_op_mul_mat_q5kp4(ctx, idx, false);
-        }
-        if (ggml_metal_op_name_ends_with(op->src[0], ".q5kp4_up")) {
-            return ggml_metal_op_mul_mat_q5kp4(ctx, idx, true);
-        }
+    const bool q5kp4_dn = ggml_metal_op_is_q5kp4_dn(op->src[0]);
+    const bool q5kp4_up = ggml_metal_op_is_q5kp4_up(op->src[0]);
+    if (q5kp4_dn || q5kp4_up) {
+        return ggml_metal_op_mul_mat_q5kp4(ctx, idx, q5kp4_up);
+    }
+    if (ggml_metal_op_is_q5kp4(op->src[1])) {
+        GGML_ABORT("%s: tile4_q5_K tensor '%s' used as MUL_MAT src1", __func__, op->src[1]->name);
     }
 
     if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
@@ -3636,6 +3671,9 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
             const ggml_tensor * x_down  = mm_down->src[1];
             const ggml_tensor * w_gate  = mm_gate->src[0];
             const ggml_tensor * x_gate  = mm_gate->src[1];
+            if (ggml_metal_op_is_q5kp4(w_down) || ggml_metal_op_is_q5kp4(w_gate)) {
+                GGML_ABORT("%s: tile4_q5_K tensor reached unsupported MUL_MAT_GATED fusion", __func__);
+            }
 
             int32_t wg_type = 0;
             switch (w_gate->type) {
@@ -3693,6 +3731,9 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
             const ggml_tensor * w_gate  = op_gate->src[0];
             const ggml_tensor * w_up    = op_up->src[0];
             const ggml_tensor * src1    = op_gate->src[1];
+            if (ggml_metal_op_is_q5kp4(w_gate) || ggml_metal_op_is_q5kp4(w_up)) {
+                GGML_ABORT("%s: tile4_q5_K tensor reached unsupported MUL_MAT_SWIGLU fusion", __func__);
+            }
 
             GGML_TENSOR_LOCALS( int32_t, ne0, w_gate, ne);
             GGML_TENSOR_LOCALS(uint64_t, nb0, w_gate, nb);
