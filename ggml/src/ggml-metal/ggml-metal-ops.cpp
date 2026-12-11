@@ -2880,8 +2880,9 @@ static int ggml_metal_op_gated_delta_net_impl(ggml_metal_op_t ctx, int idx, cons
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(st_dst[3]),  ida++); // st_b
 
     const int nsg = pipeline.nsg;
+    const int nr0 = pipeline.nr0;
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/(nsg * nr0), op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
 
     return n_fuse;
 }

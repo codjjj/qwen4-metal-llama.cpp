@@ -886,12 +886,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     const bool s_f16  = op->src[5]->type == GGML_TYPE_F16;
 
     const int nsg = op->src[2]->ne[0]/32;
+    const int nr0 = (nsg == 4 && (ne20 % 16 == 0)) ? 4 : 1;
 
     GGML_ASSERT(op->src[5]->type == GGML_TYPE_F32 || op->src[5]->type == GGML_TYPE_F16);
     GGML_ASSERT(op->ne[0] == ne20 * ne21);
     GGML_ASSERT(ne20 % 32 == 0);
 
-    snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
+    if (nr0 > 1) {
+        snprintf(base, 256, "kernel_gated_delta_net_%s_%d_r%d", ggml_type_name(op->src[0]->type), nsg, nr0);
+    } else {
+        snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
+    }
     snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d_sf16=%d_of16=%d_st=%d",
              base, ne20, ne30, K, replay ? 1 : 0, s_f16 ? 1 : 0, out_f16 ? 1 : 0, store_in ? 1 : 0);
 
@@ -913,6 +918,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     }
 
     res.nsg = nsg;
+    res.nr0 = nr0;
 
     return res;
 }
