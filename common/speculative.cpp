@@ -3572,6 +3572,16 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             return out;
         }
 
+        if (horizon != nullptr) {
+            // cold short match: DFlash-2 drafts instead and takes this draft only if its own walk agrees
+            if (streak[seq_id] == 0 && best_len < n_min + 3 && horizon->checks_weak()) {
+                horizon->weak_draft[seq_id] = std::move(out);
+                out.clear();
+                return out;
+            }
+            out.resize((size_t) horizon->snap_len((int32_t) out.size(), streak[seq_id] >= 1 ? 0.99f : 0.90f));
+        }
+
         last_draft_len[seq_id] = (int32_t) out.size();
         last_from_ring[seq_id] = from_ring;
         if (from_ring) {
@@ -3627,6 +3637,13 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 cooldown[seq_id] = (ld >= 8 && n_accepted <= 2) ? 2 : 0;
             }
         } else {
+            // a weak draft of this matcher that DFlash-2 confirmed and the target accepted starts the copy streak
+            const int32_t ld = horizon != nullptr ? horizon->weak_confirmed[seq_id] : 0;
+            if (ld >= 4 && (int32_t) n_accepted - (horizon->n_decode[seq_id] > 1 ? 1 : 0) >= ld - 1) {
+                streak[seq_id]   = 1;
+                cooldown[seq_id] = 0;
+                return;
+            }
             streak[seq_id] = 0;
             if (cooldown[seq_id] > 0) {
                 cooldown[seq_id]--;
