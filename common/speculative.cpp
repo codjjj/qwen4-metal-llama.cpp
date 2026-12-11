@@ -1720,6 +1720,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             dflash2_seed[seq_id] = -1;
             if (seq_id == 0) {
                 trace_pending.clear();
+                if (!trace_path.empty()) {
+                    std::ofstream ofs(trace_path, std::ios::app);
+                    ofs << "{\"prompt\":[";
+                    for (size_t i = 0; i < prompt.size(); ++i) {
+                        ofs << (i > 0 ? "," : "") << prompt[i];
+                    }
+                    ofs << "]}\n";
+                }
             }
         }
 
