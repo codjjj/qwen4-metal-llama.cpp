@@ -2378,10 +2378,10 @@ kernel void kernel_mul_mv_iq2_xxs_f32(
     kernel_mul_mv_iq2_xxs_f32_disp<constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
-// Fast Apple7 half4-LUT loaders & y32 vectorized cores for IQ2_XS / IQ2_S / IQ3_XXS
+// Fast Apple7 half4-LUT loaders & y16/y32 vectorized cores for IQ2_XS / IQ2_S / IQ3_XXS
 // Pre-expanding uchar4 grid entries once into threadgroup half4 eliminates all inner-loop
 // uchar->float conversions, letting Apple7 issue native f16-source FP32 FMA at full rate,
-// while ksigns_iq2xs replaces popcount+parity and amortized outer NR0 cuts LUT copy traffic 4x.
+// while 3-ALU popcount parity avoids constant-pool gathers and amortized outer NR0 cuts LUT copy traffic.
 template<int IQ_KIND>
 inline void iq_load_lut_h4(threadgroup char * shmem, ushort tiitg, ushort nth) {
     threadgroup half4 * sh_h4 = (threadgroup half4 *) shmem;
