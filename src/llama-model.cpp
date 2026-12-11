@@ -2352,7 +2352,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     //   - hc_*_up          [256, 4*n_embd]: stream-interleaved [c, ih=0..3] tile4_q5_K (704 B contiguous per channel)
     //   - hc_*_down_inject [K,   N]:        4-row-tiled [N/4, K/256] tile4_q5_K (704 B SoA: meta[64], qh[128], qs_lo[256], qs_hi[256])
     if (const char * env_hc = std::getenv("LLAMA_REPACK_HC_Q5K")) {
-        if (std::atoi(env_hc) > 0) {
+        const int hc_mode = std::atoi(env_hc);
+        if (hc_mode > 0) {
             const int64_t t_start = ggml_time_us();
             struct HcRepackEntry {
                 ggml_tensor ** slot;
@@ -2377,10 +2378,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 entries.push_back({ slot, is_up });
             };
             for (auto & layer : layers) {
-                maybe_add(&layer.hc_attn_up,          true);
-                maybe_add(&layer.hc_ffn_up,           true);
+                // Mode 1 (default): repack hc_*_down_inject only (~110 MiB; big M=1..64 wins, zero pp32/pp64/pp512 up regression).
+                // Mode 2: also repack hc_*_up (~220 MiB total; decode-only workloads).
                 maybe_add(&layer.hc_attn_down_inject, false);
                 maybe_add(&layer.hc_ffn_down_inject,  false);
+                if (hc_mode >= 2) {
+                    maybe_add(&layer.hc_attn_up, true);
+                    maybe_add(&layer.hc_ffn_up,  true);
+                }
             }
             if (!entries.empty()) {
                 ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type((*entries[0].slot)->buffer);

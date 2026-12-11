@@ -962,7 +962,7 @@ kernel void kernel_dsv4_hc_post_gated_norm_mul_f32_4(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const float tot = (shmem_f32[0] + shmem_f32[1]) + (shmem_f32[2] + shmem_f32[3]);
-        const float scale = rsqrt(tot * (1.0f / 2048.0f) + args.eps);
+        const float scale = 1.0f / sqrt(tot * (1.0f / 2048.0f) + args.eps);
         FOR_UNROLL (int k = 0; k < 4; ++k) {
             const int idx = (int) tpitg.x + k * 128;
             n_ptr[idx] = (out[k] * scale) * w_ptr[idx];
@@ -993,7 +993,7 @@ kernel void kernel_dsv4_hc_post_gated_norm_mul_f32_4(
         sumf = shmem_f32[tiisg];
         sumf = simd_sum(sumf);
 
-        const float scale = rsqrt(sumf / (float) args.n_embd + args.eps);
+        const float scale = 1.0f / sqrt(sumf / (float) args.n_embd + args.eps);
         if ((int) tpitg.x < ne0_4) {
             n_ptr[tpitg.x] = (out * scale) * w_ptr[tpitg.x];
         }
@@ -1015,7 +1015,7 @@ kernel void kernel_dsv4_hc_post_gated_norm_mul_f32_4(
         sumf = shmem_f32[tiisg];
         sumf = simd_sum(sumf);
 
-        const float scale = rsqrt(sumf / (float) args.n_embd + args.eps);
+        const float scale = 1.0f / sqrt(sumf / (float) args.n_embd + args.eps);
         for (int i0 = tpitg.x; i0 < ne0_4; i0 += ntg.x) {
             n_ptr[i0] = (h_ptr[i0] * scale) * w_ptr[i0];
         }

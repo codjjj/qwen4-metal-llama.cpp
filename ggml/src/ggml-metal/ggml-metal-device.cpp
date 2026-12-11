@@ -1235,7 +1235,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_q5kp4
     const int rt = ne11 <= 8 ? 1 : 2;
     const int nt = is_up ? 1 : (ne01 >= 256 && ne11 >= 32 ? 2 : 1);
     const int n_steps = ne00 / 64;
-    int nsg = is_up ? ggml_metal_halve_to_limit(4, n_steps) : ggml_metal_halve_to_limit(ne11 >= 32 ? 8 : 16, n_steps);
+    int nsg = is_up ? (ne11 >= 32 ? 1 : ggml_metal_halve_to_limit(4, n_steps))
+                    : ggml_metal_halve_to_limit(ne11 >= 64 ? 4 : (ne11 >= 32 ? 8 : 16), n_steps);
     const int tile_mult = is_up ? 4 : nt;
     while (nsg > 1 && (size_t) nsg * tile_mult * rt * 64 * sizeof(float) > GGML_METAL_MMA_SMEM_MAX) {
         nsg /= 2;
@@ -1264,7 +1265,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_q5kp4
         p.nsg  = cur_nsg;
         p.nr0  = is_up ? GGML_METAL_MMA_TILE : (GGML_METAL_MMA_TILE * nt);
         p.nr1  = GGML_METAL_MMA_TILE * rt;
-        p.smem = (size_t) cur_nsg * tile_mult * rt * 64 * sizeof(float);
+        p.smem = cur_nsg == 1 ? 0 : (size_t) cur_nsg * tile_mult * rt * 64 * sizeof(float);
         return p;
     };
 

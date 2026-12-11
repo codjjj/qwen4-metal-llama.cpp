@@ -319,7 +319,7 @@ kernel void kernel_gated_delta_net_vec4_impl(
     const uint i01 = i21 % args.ne01;
     const uint i11 = i21 % args.ne11;
 
-    const float scale = rsqrt((float) S_v);
+    const float scale = 1.0f / sqrt((float) S_v);
 
     const uint state_in_base = (i23 * args.ne21 + i21) * S_v * S_v + i20_0 * S_v;
 
