@@ -1478,8 +1478,15 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         GGML_ASSERT(ubatch->n_seq_id[i] == 1 && "PLE n-gram embeddings do not support tokens shared by multiple sequences");
     }
 
+    static const bool ple_trace = []() {
+        const char * v = std::getenv("LLAMA_UB_TRACE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const int64_t t_ple0 = ple_trace ? ggml_time_us() : 0;
+
     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
+    const int64_t t_ple1 = ple_trace ? ggml_time_us() : 0;
 
     for (int64_t i = 0; i < n_tokens; ++i) {
         // an EOS in the window resets everything at or before it
@@ -1508,17 +1515,30 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             }
         }
     }
+    const int64_t t_ple2 = ple_trace ? ggml_time_us() : 0;
 
+    bool did_prefetch = false;
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
+            did_prefetch = true;
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }
     }
+    const int64_t t_ple3 = ple_trace ? ggml_time_us() : 0;
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+    if (ple_trace) {
+        const int64_t t_ple4 = ggml_time_us();
+        fprintf(stderr, "[PLE_SETIN] n=%lld rows=%zu pref=%d | prev=%.3f hash=%.3f madvise=%.3f set=%.3f\n",
+                (long long) n_tokens, idx.size(), did_prefetch ? 1 : 0,
+                (t_ple1 - t_ple0) / 1000.0,
+                (t_ple2 - t_ple1) / 1000.0,
+                (t_ple3 - t_ple2) / 1000.0,
+                (t_ple4 - t_ple3) / 1000.0);
+    }
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.

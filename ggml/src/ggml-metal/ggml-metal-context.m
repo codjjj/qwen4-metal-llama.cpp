@@ -11,6 +11,11 @@
 #import <Foundation/Foundation.h>
 
 #import <Metal/Metal.h>
+#include <time.h>
+
+static inline double ggml_metal_now_sec(void) {
+    return (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+}
 
 #undef MIN
 #undef MAX
@@ -88,6 +93,26 @@ struct ggml_metal {
     // error state - set when a command buffer fails during synchronize
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
+
+    // optional per-CB attribution trace (env: GGML_METAL_CB_TRACE=1|2)
+    int                  cb_trace;
+    int                  cb_trace_calls;
+    int                  cb_trace_n_nodes;
+    int                  cb_trace_n_cbs;
+    double               cb_trace_enter_s;
+    double               cb_trace_exit_s;
+    double               cb_trace_prev_sync_s;
+    id<MTLCommandBuffer> cb_trace_cbs[128];
+    int                  cb_trace_i0[128];
+    int                  cb_trace_i1[128];
+    double               cb_trace_t_start[128];
+    double               cb_trace_t_init[128];
+    double               cb_trace_t_enc[128];
+    double               cb_trace_t_commit[128];
+    id<MTLCommandBuffer> cb_trace_rd_cb;
+    double               cb_trace_rd_commit_s;
+    int                  cb_trace_rd_n;
+    size_t               cb_trace_rd_bytes;
 };
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
@@ -180,6 +205,16 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         }
 
         res->has_error = false;
+
+        {
+            const char * val = getenv("GGML_METAL_CB_TRACE");
+            res->cb_trace = (val && val[0]) ? atoi(val) : 0;
+        }
+        res->cb_trace_calls       = 0;
+        res->cb_trace_n_nodes     = 0;
+        res->cb_trace_n_cbs       = 0;
+        res->cb_trace_prev_sync_s = 0.0;
+        res->cb_trace_rd_cb       = nil;
 
         res->gf = nil;
         res->encode_async = nil;
@@ -279,6 +314,13 @@ static void ggml_metal_flush_readbacks(ggml_metal_t ctx) {
 
     [ctx->cmd_buf_rd commit];
 
+    if (__builtin_expect(ctx->cb_trace > 0, 0)) {
+        ctx->cb_trace_rd_cb       = ctx->cmd_buf_rd;
+        ctx->cb_trace_rd_commit_s = ggml_metal_now_sec();
+        ctx->cb_trace_rd_n        = ctx->n_rd;
+        ctx->cb_trace_rd_bytes    = ctx->n_rd_bytes;
+    }
+
     [ctx->cmd_bufs_ext addObject:ctx->cmd_buf_rd];
     ctx->cmd_buf_last = ctx->cmd_buf_rd;
 
@@ -290,12 +332,133 @@ static void ggml_metal_flush_readbacks(ggml_metal_t ctx) {
 }
 
 void ggml_metal_synchronize(ggml_metal_t ctx) {
+    const bool do_trace = __builtin_expect(ctx->cb_trace > 0 && ctx->cb_trace_n_cbs > 0, 0);
+    const double t_sync_enter = do_trace ? ggml_metal_now_sec() : 0.0;
+
     ggml_metal_flush_readbacks(ctx);
+
+    const double t_wait_enter = do_trace ? ggml_metal_now_sec() : 0.0;
 
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
         [ctx->cmd_buf_last waitUntilCompleted];
         ctx->cmd_buf_last = nil;
+    }
+
+    const double t_wait_exit = do_trace ? ggml_metal_now_sec() : 0.0;
+
+    if (do_trace) {
+        const int n = ctx->cb_trace_n_cbs;
+        double gpu_sum_ms = 0.0;
+        double gap_sum_ms = 0.0;
+        double gap_max_ms = 0.0;
+        int    n_gaps     = 0;
+        double init_sum_ms = 0.0;
+        double enc_sum_ms  = 0.0;
+        double cmt_sum_ms  = 0.0;
+        double first_gs = 0.0, last_ge = 0.0, prev_ge = 0.0;
+
+        for (int k = 0; k < n; ++k) {
+            id<MTLCommandBuffer> cb = ctx->cb_trace_cbs[k];
+            const double gs = [cb GPUStartTime];
+            const double ge = [cb GPUEndTime];
+            const double gd = (ge > gs) ? (ge - gs) * 1000.0 : 0.0;
+            gpu_sum_ms += gd;
+            init_sum_ms += (ctx->cb_trace_t_init[k] - ctx->cb_trace_t_start[k]) * 1000.0;
+            enc_sum_ms  += (ctx->cb_trace_t_enc[k]  - ctx->cb_trace_t_init[k])  * 1000.0;
+            cmt_sum_ms  += (ctx->cb_trace_t_commit[k] - ctx->cb_trace_t_enc[k]) * 1000.0;
+            if (k == 0) {
+                first_gs = gs;
+            }
+            if (ge > last_ge) {
+                last_ge = ge;
+            }
+            if (prev_ge > 0.0 && gs > prev_ge) {
+                const double gap = (gs - prev_ge) * 1000.0;
+                gap_sum_ms += gap;
+                if (gap > gap_max_ms) gap_max_ms = gap;
+                n_gaps++;
+            }
+            if (ge > prev_ge) {
+                prev_ge = ge;
+            }
+        }
+
+        double rd_gpu_ms = 0.0, rd_gap_ms = 0.0, final_ge = last_ge;
+        if (ctx->cb_trace_rd_cb != nil) {
+            const double rgs = [ctx->cb_trace_rd_cb GPUStartTime];
+            const double rge = [ctx->cb_trace_rd_cb GPUEndTime];
+            rd_gpu_ms = (rge > rgs) ? (rge - rgs) * 1000.0 : 0.0;
+            if (last_ge > 0.0 && rgs > last_ge) {
+                rd_gap_ms = (rgs - last_ge) * 1000.0;
+            }
+            if (rge > final_ge) {
+                final_ge = rge;
+            }
+        }
+
+        const double gpu_span_ms     = (last_ge > first_gs) ? (last_ge - first_gs) * 1000.0 : 0.0;
+        const double cb0_commit_ms   = (ctx->cb_trace_t_commit[0] - ctx->cb_trace_enter_s) * 1000.0;
+        const double submit_to_gpu0  = (first_gs - ctx->cb_trace_t_commit[0]) * 1000.0;
+        const double cpu_enc_all_ms  = (ctx->cb_trace_exit_s - ctx->cb_trace_enter_s) * 1000.0;
+        const double flush_rd_ms     = (t_wait_enter - t_sync_enter) * 1000.0;
+        const double sync_wait_ms    = (t_wait_exit - t_wait_enter) * 1000.0;
+        const double wakeup_lag_ms   = (final_ge > 0.0) ? (t_wait_exit - final_ge) * 1000.0 : 0.0;
+        const double wakeup_vs_comp  = (last_ge > 0.0) ? (t_wait_exit - last_ge) * 1000.0 : 0.0;
+        const double metal_wall_ms   = (t_wait_exit - ctx->cb_trace_enter_s) * 1000.0;
+        const double step_to_step_ms = (ctx->cb_trace_prev_sync_s > 0.0) ? (t_wait_exit - ctx->cb_trace_prev_sync_s) * 1000.0 : 0.0;
+
+        ctx->cb_trace_calls++;
+        fprintf(stderr,
+            "[CB_TRACE] call=%d nodes=%d cbs=%d | wall=%.3f step=%.3f | gpu_span=%.3f gpu_sum=%.3f gaps=%.3f(n=%d,max=%.3f) | "
+            "cb0_cmt=%.3f q_lat=%.3f enc_all=%.3f(init=%.3f,enc=%.3f,cmt=%.3f) | "
+            "rd_flush=%.3f rd_gpu=%.3f(n=%d,%zuB,gap=%.3f) | wait=%.3f wake=%.3f(vs_comp=%.3f)\n",
+            ctx->cb_trace_calls, ctx->cb_trace_n_nodes, n,
+            metal_wall_ms, step_to_step_ms,
+            gpu_span_ms, gpu_sum_ms, gap_sum_ms, n_gaps, gap_max_ms,
+            cb0_commit_ms, submit_to_gpu0, cpu_enc_all_ms, init_sum_ms, enc_sum_ms, cmt_sum_ms,
+            flush_rd_ms, rd_gpu_ms, ctx->cb_trace_rd_n, ctx->cb_trace_rd_bytes, rd_gap_ms,
+            sync_wait_ms, wakeup_lag_ms, wakeup_vs_comp);
+
+        if (ctx->cb_trace >= 2 && (ctx->cb_trace_calls == 6 || ctx->cb_trace_calls == 10 || ctx->cb_trace >= 3)) {
+            double pge = 0.0;
+            for (int k = 0; k < n; ++k) {
+                id<MTLCommandBuffer> cb = ctx->cb_trace_cbs[k];
+                const double gs = [cb GPUStartTime];
+                const double ge = [cb GPUEndTime];
+                const double ks = [cb kernelStartTime];
+                const double ke = [cb kernelEndTime];
+                const double gap = (pge > 0.0) ? (gs - pge) * 1000.0 : 0.0;
+                fprintf(stderr,
+                    "  cb[%2d] nodes=[%4d..%4d)(%4d) | cpu: init=%5.3f enc=%5.3f cmt=%5.3f @+%6.3f | "
+                    "gpu: +%6.3f..+%6.3f dur=%6.3f gap=%6.3f (kern=%6.3f)\n",
+                    k, ctx->cb_trace_i0[k], ctx->cb_trace_i1[k], ctx->cb_trace_i1[k] - ctx->cb_trace_i0[k],
+                    (ctx->cb_trace_t_init[k] - ctx->cb_trace_t_start[k]) * 1000.0,
+                    (ctx->cb_trace_t_enc[k]  - ctx->cb_trace_t_init[k])  * 1000.0,
+                    (ctx->cb_trace_t_commit[k] - ctx->cb_trace_t_enc[k]) * 1000.0,
+                    (ctx->cb_trace_t_commit[k] - ctx->cb_trace_enter_s)  * 1000.0,
+                    (gs - ctx->cb_trace_enter_s) * 1000.0,
+                    (ge - ctx->cb_trace_enter_s) * 1000.0,
+                    (ge - gs) * 1000.0, gap, (ke - ks) * 1000.0);
+                pge = ge;
+            }
+            if (ctx->cb_trace_rd_cb != nil) {
+                const double rgs = [ctx->cb_trace_rd_cb GPUStartTime];
+                const double rge = [ctx->cb_trace_rd_cb GPUEndTime];
+                fprintf(stderr,
+                    "  cb[RD] n=%d bytes=%zu | cmt @+%6.3f | gpu: +%6.3f..+%6.3f dur=%6.3f gap=%6.3f | sync_exit @+%6.3f\n",
+                    ctx->cb_trace_rd_n, ctx->cb_trace_rd_bytes,
+                    (ctx->cb_trace_rd_commit_s - ctx->cb_trace_enter_s) * 1000.0,
+                    (rgs - ctx->cb_trace_enter_s) * 1000.0,
+                    (rge - ctx->cb_trace_enter_s) * 1000.0,
+                    (rge - rgs) * 1000.0, (pge > 0.0) ? (rgs - pge) * 1000.0 : 0.0,
+                    (t_wait_exit - ctx->cb_trace_enter_s) * 1000.0);
+            }
+        }
+
+        ctx->cb_trace_prev_sync_s = t_wait_exit;
+        ctx->cb_trace_n_cbs       = 0;
+        ctx->cb_trace_rd_cb       = nil;
     }
 
     // check status of all command buffers
@@ -1153,8 +1316,16 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
             const int n_nodes_chunk = 256;
+            const bool do_trace = __builtin_expect(ctx->cb_trace > 0, 0);
+            if (do_trace) {
+                ctx->cb_trace_enter_s = ggml_metal_now_sec();
+                ctx->cb_trace_n_nodes = gf->n_nodes;
+                ctx->cb_trace_n_cbs   = 0;
+                ctx->cb_trace_rd_cb   = nil;
+            }
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
+                const double t0 = do_trace ? ggml_metal_now_sec() : 0.0;
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                 int i1 = i0;
                 while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
@@ -1168,6 +1339,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
+                const double t1 = do_trace ? ggml_metal_now_sec() : 0.0;
 
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
                     const int res = ggml_metal_op_encode(ctx_op, idx);
@@ -1179,8 +1351,21 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 }
 
                 ggml_metal_op_free(ctx_op);
+                const double t2 = do_trace ? ggml_metal_now_sec() : 0.0;
 
                 [cmd_buf commit];
+                const double t3 = do_trace ? ggml_metal_now_sec() : 0.0;
+
+                if (do_trace && ctx->cb_trace_n_cbs < 128) {
+                    const int k = ctx->cb_trace_n_cbs++;
+                    ctx->cb_trace_cbs[k]      = cmd_buf;
+                    ctx->cb_trace_i0[k]       = i0;
+                    ctx->cb_trace_i1[k]       = i1;
+                    ctx->cb_trace_t_start[k]  = t0;
+                    ctx->cb_trace_t_init[k]   = t1;
+                    ctx->cb_trace_t_enc[k]    = t2;
+                    ctx->cb_trace_t_commit[k] = t3;
+                }
 
                 // checked and released by ggml_metal_synchronize
                 [ctx->cmd_bufs_ext addObject:cmd_buf];
@@ -1188,6 +1373,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ctx->cmd_buf_last = cmd_buf;
 
                 i0 = i1;
+            }
+
+            if (do_trace) {
+                ctx->cb_trace_exit_s = ggml_metal_now_sec();
             }
 
             return GGML_STATUS_SUCCESS;

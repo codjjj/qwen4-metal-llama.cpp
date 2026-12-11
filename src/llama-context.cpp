@@ -1896,11 +1896,19 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    static const bool ub_trace = []() {
+        const char * v = getenv("LLAMA_UB_TRACE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const int64_t t_ub0 = ub_trace ? ggml_time_us() : 0;
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+
+    const int64_t t_apply = ub_trace ? ggml_time_us() : 0;
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -1913,10 +1921,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // the graph is no longer allocated if the partner reallocated them
     const bool allocated = gf_res_prev_active == res && ggml_backend_sched_acquire(sched.get());
 
+    const int64_t t_acq = ub_trace ? ggml_time_us() : 0;
+    bool reused = false;
+    int64_t t_build = t_acq;
+    int64_t t_alloc = t_acq;
+
     if (!graph_reuse_disable && allocated && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        reused = true;
+        t_build = ub_trace ? ggml_time_us() : 0;
+        t_alloc = t_build;
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
@@ -1927,6 +1943,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
+        t_build = ub_trace ? ggml_time_us() : 0;
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -1941,6 +1958,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        t_alloc = ub_trace ? ggml_time_us() : 0;
 
         gf_res_prev_active = res;
     }
@@ -1954,8 +1972,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+    const int64_t t_setin = ub_trace ? ggml_time_us() : 0;
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    const int64_t t_launch = ub_trace ? ggml_time_us() : 0;
+    if (ub_trace) {
+        fprintf(stderr,
+            "[UB] arch=%s n=%u out=%u seqs=%u reused=%d nodes=%d splits=%d apply=%.3f acq=%.3f build=%.3f alloc=%.3f setin=%.3f launch=%.3f\n",
+            model.arch_name().c_str(), ubatch.n_tokens, n_outputs, ubatch.n_seqs,
+            reused ? 1 : 0, ggml_graph_n_nodes(res->get_gf()), ggml_backend_sched_get_n_splits(sched.get()),
+            (t_apply - t_ub0) / 1000.0,
+            (t_acq - t_apply) / 1000.0,
+            (t_build - t_acq) / 1000.0,
+            (t_alloc - t_build) / 1000.0,
+            (t_setin - t_alloc) / 1000.0,
+            (t_launch - t_setin) / 1000.0);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
