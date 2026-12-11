@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <cstdlib>
 #include <new>
 
 #if defined(__APPLE__)
@@ -420,7 +421,18 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    // n-gram drafts longer than this roll back with a full checkpoint instead of the recurrent replay
+    // each extra slot costs replay memory per sequence, LLAMA_SPEC_NGRAM_RS_CAP raises it for long copy bursts
+    static int32_t ngram_rs_cap() {
+        const char * v = std::getenv("LLAMA_SPEC_NGRAM_RS_CAP");
+        if (v == nullptr || v[0] == '\0') {
+            return 32;
+        }
+        return std::max(8, std::min(96, std::atoi(v)));
+    }
+
     uint32_t need_n_rs_seq() const {
+        const int32_t rs_cap = ngram_rs_cap();
         int32_t n_rs = 0;
         for (const auto t : types) {
             switch (t) {
@@ -433,16 +445,16 @@ struct common_params_speculative {
                     n_rs = std::max(n_rs, draft.n_max);
                     break;
                 case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
-                    n_rs = std::max(n_rs, std::min<int32_t>(ngram_simple.size_m, 32));
+                    n_rs = std::max(n_rs, std::min<int32_t>(ngram_simple.size_m, rs_cap));
                     break;
                 case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
-                    n_rs = std::max(n_rs, std::min<int32_t>(ngram_map_k.size_m, 32));
+                    n_rs = std::max(n_rs, std::min<int32_t>(ngram_map_k.size_m, rs_cap));
                     break;
                 case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
-                    n_rs = std::max(n_rs, std::min<int32_t>(ngram_map_k4v.size_m, 32));
+                    n_rs = std::max(n_rs, std::min<int32_t>(ngram_map_k4v.size_m, rs_cap));
                     break;
                 case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
-                    n_rs = std::max(n_rs, std::min<int32_t>(ngram_mod.n_max, 32));
+                    n_rs = std::max(n_rs, std::min<int32_t>(ngram_mod.n_max, rs_cap));
                     break;
                 case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                     n_rs = std::max(n_rs, 8);

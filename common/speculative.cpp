@@ -2598,9 +2598,13 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     // opt-in adaptive longest-suffix matcher for chaining before neural drafters (LLAMA_SPEC_NGRAM_ADAPTIVE=1)
     bool    adaptive_suffix = false;
     int32_t min_draft_len   = 4;
+    int32_t m_max           = 1; // longest draft, kept within the rollback slots of a recurrent target
     std::vector<int32_t> cooldown;
     std::vector<int32_t> streak;
     std::vector<int32_t> last_draft_len;
+
+    // draft length per streak level 1, 2, ... (LLAMA_SPEC_NGRAM_RAMP=a,b,..), the last one repeats
+    std::vector<int32_t> ramp;
 
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
@@ -2618,11 +2622,24 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         if (const char * v = std::getenv("LLAMA_SPEC_NGRAM_MIN_DRAFT"); v != nullptr && v[0] != '\0') {
             min_draft_len = std::max(1, std::atoi(v));
         }
+        if (const char * v = std::getenv("LLAMA_SPEC_NGRAM_RAMP"); v != nullptr && v[0] != '\0') {
+            for (const auto & s : string_split<std::string>(v, ',')) {
+                ramp.push_back(std::max(1, std::atoi(s.c_str())));
+            }
+        }
+
+        auto * ctx_tgt = params.draft.ctx_tgt;
+
+        m_max = std::max<int32_t>(1, config.size_mgram);
+        if (ctx_tgt != nullptr && llama_n_rs_seq(ctx_tgt) > 0) {
+            // a longer draft would roll back with a full checkpoint
+            m_max = std::min<int32_t>(m_max, (int32_t) llama_n_rs_seq(ctx_tgt));
+        }
 
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
-        SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d, adaptive=%d, min_draft=%d\n",
+        SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d, adaptive=%d, min_draft=%d, m_max=%d\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits,
-                (int) adaptive_suffix, min_draft_len);
+                (int) adaptive_suffix, min_draft_len, m_max);
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
@@ -2638,11 +2655,22 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         return true;
     }
 
+    // draft length at streak level s >= 1
+    int32_t ramp_len(int32_t s) const {
+        if (!ramp.empty()) {
+            return std::min(m_max, ramp[std::min((size_t) s, ramp.size()) - 1]);
+        }
+        const int32_t m_base = std::min(m_max, 24);
+        if (s == 1) {
+            return std::min(m_base, std::max(12, m_base * 3 / 4));
+        }
+        return s == 2 ? m_base : m_max;
+    }
+
     llama_tokens draft_adaptive_suffix(llama_seq_id seq_id, const llama_tokens & tokens, llama_token sampled) {
         llama_tokens out;
         const size_t cur_len = tokens.size();
         const int32_t n_min  = std::max<int32_t>(2, config.size_ngram);
-        const int32_t m_max  = std::max<int32_t>(1, config.size_mgram);
         if (cur_len < (size_t) (n_min + min_draft_len)) {
             return out;
         }
@@ -2709,12 +2737,10 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
 
         // Streak-ramping adaptive draft horizon:
         // Probe short (6..8) on cold matches to avoid paying pp16 verify cost on brief identifier copies;
-        // ramp aggressively to 12 -> m_max once an active verbatim copy streak is confirmed.
+        // ramp up once an active verbatim copy streak is confirmed.
         int32_t target_len = 6;
-        if (streak[seq_id] >= 2) {
-            target_len = m_max;
-        } else if (streak[seq_id] == 1) {
-            target_len = std::min(m_max, std::max(12, m_max * 3 / 4));
+        if (streak[seq_id] >= 1) {
+            target_len = ramp_len(streak[seq_id]);
         } else if (best_len >= n_min + 6) {
             target_len = std::min(m_max, 12);
         } else if (best_len >= n_min + 2) {
