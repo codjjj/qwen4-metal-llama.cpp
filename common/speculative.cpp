@@ -2901,7 +2901,9 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_speculative_token_ring * ring = nullptr;
     // tokens of the running request, they enter the ring when the next one begins
     // the prompt (first seq_n_prompt tokens) is de-duplicated, the answer is kept whole so that it can be followed again
+    // seq_hist ends with the last draft, only its first seq_n_hist tokens are verified
     std::vector<llama_tokens> seq_hist;
+    std::vector<size_t>       seq_n_hist;
     std::vector<size_t>       seq_n_prompt;
     std::vector<uint8_t>      last_from_ring;
 
@@ -2919,6 +2921,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         , streak(n_seq, 0)
         , last_draft_len(n_seq, 0)
         , seq_hist(n_seq)
+        , seq_n_hist(n_seq, 0)
         , seq_n_prompt(n_seq, 0)
         , last_from_ring(n_seq, 0)
     {
@@ -2976,8 +2979,10 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             last_draft_len[seq_id] = 0;
 
             if (ring != nullptr) {
+                seq_hist[seq_id].resize(seq_n_hist[seq_id]);
                 ring->add(seq_hist[seq_id], seq_n_prompt[seq_id]);
                 seq_hist[seq_id].clear();
+                seq_n_hist[seq_id]   = 0;
                 seq_n_prompt[seq_id] = prompt.size();
             }
         }
@@ -3155,6 +3160,8 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 auto & hist = seq_hist[seq_id];
                 hist.assign(dp.prompt->begin(), dp.prompt->end());
                 hist.push_back(dp.id_last);
+                seq_n_hist[seq_id] = hist.size();
+                hist.insert(hist.end(), dp.result->begin(), dp.result->end());
             }
         }
     }
@@ -3167,6 +3174,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             if (last_from_ring[seq_id]) {
                 n_ring_acc += n_accepted;
             }
+            seq_n_hist[seq_id] = std::min(seq_n_hist[seq_id] + n_accepted, seq_hist[seq_id].size());
             const int32_t ld = last_draft_len[seq_id];
             if (ld >= 4 && (int32_t) n_accepted >= ld - 1) {
                 streak[seq_id]   = std::min(streak[seq_id] + 1, 8);
