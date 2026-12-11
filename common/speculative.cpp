@@ -2993,11 +2993,8 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         if (!ramp.empty()) {
             return std::min(m_max, ramp[std::min((size_t) s, ramp.size()) - 1]);
         }
-        const int32_t m_base = std::min(m_max, 24);
-        if (s == 1) {
-            return std::min(m_base, std::max(12, m_base * 3 / 4));
-        }
-        return s == 2 ? m_base : m_max;
+        // a long burst starts right after the first full hit, steps in between only add decodes on file edits
+        return s == 1 && m_max <= 32 ? std::min(m_max, std::max(12, m_max * 3 / 4)) : m_max;
     }
 
     llama_tokens draft_adaptive_suffix(llama_seq_id seq_id, const llama_tokens & tokens, llama_token sampled) {
