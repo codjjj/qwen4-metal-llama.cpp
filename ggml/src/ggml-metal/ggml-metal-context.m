@@ -98,13 +98,16 @@ struct ggml_metal {
     bool has_error;
 
     // adaptive command buffer chunking config (env: GGML_METAL_N_NODES_CHUNK, GGML_METAL_ADAPTIVE_CBS, GGML_METAL_ADAPTIVE_HEAD)
-    int n_nodes_chunk;
-    int adaptive_cbs;
-    int adaptive_head;
+    int  n_nodes_chunk;
+    int  adaptive_cbs;
+    int  adaptive_head;
+    bool use_safe_chunk;      // watchdog fallback to 256-node chunks when recent compute waits > 250 ms
+    bool has_compute_pending; // true when a compute graph submit awaits synchronize()
 
     // low-latency spin-poll completion wait (opt-out: GGML_METAL_POWER_SAVE_WAIT=1, budget: GGML_METAL_SPIN_WAIT_MS)
     bool                    use_spin_wait;
     uint64_t                spin_wait_ns;
+    double                  prev_wait_ms;
     Class                   cb_status_cls;
     ggml_metal_cb_status_fn cb_status_fn;
 
@@ -249,8 +252,11 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
                 res->spin_wait_ns  = (uint64_t) ms * 1000000ULL;
             }
         }
-        res->cb_status_cls = Nil;
-        res->cb_status_fn  = NULL;
+        res->use_safe_chunk      = false;
+        res->has_compute_pending = false;
+        res->prev_wait_ms        = 0.0;
+        res->cb_status_cls       = Nil;
+        res->cb_status_fn        = NULL;
 
         {
             const char * val = getenv("GGML_METAL_CB_TRACE");
@@ -377,13 +383,23 @@ static void ggml_metal_flush_readbacks(ggml_metal_t ctx) {
     ctx->n_rd_bytes = 0;
 }
 
-static void ggml_metal_cmd_buf_wait(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf) {
+static double ggml_metal_cmd_buf_wait(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf) {
     if (cmd_buf == nil) {
-        return;
+        return 0.0;
     }
-    if (!ctx->use_spin_wait || ctx->spin_wait_ns == 0) {
+
+    const double spin_budget_ms = (double) ctx->spin_wait_ns * 1e-6;
+    const bool   should_spin    = ctx->use_spin_wait && ctx->spin_wait_ns > 0 &&
+                                  (ctx->prev_wait_ms == 0.0 || ctx->prev_wait_ms <= spin_budget_ms);
+
+    if (!should_spin) {
+        const MTLCommandBufferStatus st = [cmd_buf status];
+        if (st != MTLCommandBufferStatusCommitted && st != MTLCommandBufferStatusScheduled) {
+            return 0.0;
+        }
+        const uint64_t t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         [cmd_buf waitUntilCompleted];
-        return;
+        return (double) (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_start) * 1e-6;
     }
 
     const SEL sel = @selector(status);
@@ -395,27 +411,35 @@ static void ggml_metal_cmd_buf_wait(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_b
 
     ggml_metal_cb_status_fn fn = ctx->cb_status_fn;
     if (__builtin_expect(fn == NULL, 0)) {
+        const MTLCommandBufferStatus st = [cmd_buf status];
+        if (st != MTLCommandBufferStatusCommitted && st != MTLCommandBufferStatusScheduled) {
+            return 0.0;
+        }
+        const uint64_t t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         [cmd_buf waitUntilCompleted];
-        return;
+        return (double) (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_start) * 1e-6;
     }
 
-    if (fn(cmd_buf, sel) >= MTLCommandBufferStatusCompleted) {
-        return;
+    MTLCommandBufferStatus st = fn(cmd_buf, sel);
+    if (st != MTLCommandBufferStatusCommitted && st != MTLCommandBufferStatusScheduled) {
+        return 0.0;
     }
 
     const uint64_t t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint32_t spins = 0;
-    while (fn(cmd_buf, sel) < MTLCommandBufferStatusCompleted) {
+    while ((st = fn(cmd_buf, sel)) == MTLCommandBufferStatusCommitted || st == MTLCommandBufferStatusScheduled) {
 #if defined(__aarch64__)
         __builtin_arm_yield();
 #endif
         if ((++spins & 4095u) == 0u) {
             if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_start >= ctx->spin_wait_ns) {
                 [cmd_buf waitUntilCompleted];
-                return;
+                break;
             }
         }
     }
+
+    return (double) (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_start) * 1e-6;
 }
 
 void ggml_metal_synchronize(ggml_metal_t ctx) {
@@ -426,10 +450,22 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
 
     const double t_wait_enter = do_trace ? ggml_metal_now_sec() : 0.0;
 
+    const bool was_compute = ctx->has_compute_pending;
+    ctx->has_compute_pending = false;
+
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
-        ggml_metal_cmd_buf_wait(ctx, ctx->cmd_buf_last);
+        const double wait_ms = ggml_metal_cmd_buf_wait(ctx, ctx->cmd_buf_last);
         ctx->cmd_buf_last = nil;
+
+        if (was_compute) {
+            ctx->prev_wait_ms = wait_ms;
+            if (wait_ms > 250.0) {
+                ctx->use_safe_chunk = true;
+            } else if (wait_ms < 150.0) {
+                ctx->use_safe_chunk = false;
+            }
+        }
     }
 
     const double t_wait_exit = do_trace ? ggml_metal_now_sec() : 0.0;
@@ -559,7 +595,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
             }
 
             MTLCommandBufferStatus status = [cmd_buf status];
-            if (__builtin_expect(status < MTLCommandBufferStatusCompleted, 0)) {
+            if (__builtin_expect(status == MTLCommandBufferStatusCommitted || status == MTLCommandBufferStatusScheduled, 0)) {
                 [cmd_buf waitUntilCompleted];
                 status = [cmd_buf status];
             }
@@ -580,7 +616,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
             id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs_ext[i];
 
             MTLCommandBufferStatus status = [cmd_buf status];
-            if (__builtin_expect(status < MTLCommandBufferStatusCompleted, 0)) {
+            if (__builtin_expect(status == MTLCommandBufferStatusCommitted || status == MTLCommandBufferStatusScheduled, 0)) {
                 [cmd_buf waitUntilCompleted];
                 status = [cmd_buf status];
             }
@@ -797,6 +833,7 @@ static enum ggml_status ggml_metal_graph_compute_profile(ggml_metal_t ctx, struc
         if (ctx->cmd_buf_last) {
             [ctx->cmd_buf_last waitUntilCompleted];
             ctx->cmd_buf_last = nil;
+            ctx->has_compute_pending = false;
         }
         int i = 0;
         while (i < gf->n_nodes) {
@@ -960,6 +997,7 @@ static enum ggml_status ggml_metal_graph_compute_profile_cb(ggml_metal_t ctx, st
         if (ctx->cmd_buf_last) {
             [ctx->cmd_buf_last waitUntilCompleted];
             ctx->cmd_buf_last = nil;
+            ctx->has_compute_pending = false;
         }
 
         if (!do_sample) {
@@ -1353,6 +1391,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             if (ctx->cmd_buf_last) {
                 [ctx->cmd_buf_last waitUntilCompleted];
                 ctx->cmd_buf_last = nil;
+                ctx->has_compute_pending = false;
             }
 
             if (!ctx->capture_started) {
@@ -1394,7 +1433,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // so CPU encoding stays strictly ahead of GPU execution while eliminating ~19-25 inter-CB bubbles and redundant
         // ggml_metal_op_init work. opt out via GGML_METAL_N_NODES_CHUNK.
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-            const int fixed_chunk = ctx->n_nodes_chunk;
+            const int fixed_chunk = ctx->n_nodes_chunk > 0
+                ? ctx->n_nodes_chunk
+                : (ctx->use_safe_chunk && gf->n_nodes > 512 ? 256 : 0);
             const int max_cbs     = (fixed_chunk > 0 || gf->n_nodes <= 512) ? 1 : ctx->adaptive_cbs;
             int       chunk_sz    = ctx->adaptive_head;
 
@@ -1474,6 +1515,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ctx->cmd_buf_last = cmd_buf;
 
                 i0 = i1;
+            }
+
+            if (gf->n_nodes > 0) {
+                ctx->has_compute_pending = true;
             }
 
             if (do_trace) {
@@ -1613,6 +1658,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             if (res != GGML_STATUS_SUCCESS) {
                 return res;
             }
+        } else if (ctx->cmd_buf_last) {
+            ctx->has_compute_pending = true;
         }
     }
 

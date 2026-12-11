@@ -533,7 +533,7 @@ private:
     std::vector<graph_cache_slot> graph_cache;
     uint64_t                      graph_cache_tick       = 0;
     size_t                        graph_cache_max_slots  = 10; // env: LLAMA_GRAPH_CACHE_SIZE (0/1 disables multi-slot)
-    size_t                        graph_cache_slot_nodes = 0;  // observed (n_nodes + n_leafs) from sched_reserve()
+    size_t                        graph_cache_slot_nodes = 0;  // observed n_nodes from sched_reserve()
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
