@@ -11,7 +11,10 @@
 #import <Foundation/Foundation.h>
 
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #include <time.h>
+
+typedef MTLCommandBufferStatus (*ggml_metal_cb_status_fn)(id, SEL);
 
 static inline double ggml_metal_now_sec(void) {
     return (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
@@ -98,6 +101,12 @@ struct ggml_metal {
     int n_nodes_chunk;
     int adaptive_cbs;
     int adaptive_head;
+
+    // low-latency spin-poll completion wait (opt-out: GGML_METAL_POWER_SAVE_WAIT=1, budget: GGML_METAL_SPIN_WAIT_MS)
+    bool                    use_spin_wait;
+    uint64_t                spin_wait_ns;
+    Class                   cb_status_cls;
+    ggml_metal_cb_status_fn cb_status_fn;
 
     // optional per-CB attribution trace (env: GGML_METAL_CB_TRACE=1|2)
     int                  cb_trace;
@@ -227,6 +236,23 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         }
 
         {
+            const char * val = getenv("GGML_METAL_POWER_SAVE_WAIT");
+            res->use_spin_wait = !(val && val[0] != '\0' && val[0] != '0');
+        }
+        {
+            const char * val = getenv("GGML_METAL_SPIN_WAIT_MS");
+            int ms = (val && val[0]) ? atoi(val) : 25;
+            if (ms <= 0) {
+                res->use_spin_wait = false;
+                res->spin_wait_ns  = 0;
+            } else {
+                res->spin_wait_ns  = (uint64_t) ms * 1000000ULL;
+            }
+        }
+        res->cb_status_cls = Nil;
+        res->cb_status_fn  = NULL;
+
+        {
             const char * val = getenv("GGML_METAL_CB_TRACE");
             res->cb_trace = (val && val[0]) ? atoi(val) : 0;
         }
@@ -351,6 +377,47 @@ static void ggml_metal_flush_readbacks(ggml_metal_t ctx) {
     ctx->n_rd_bytes = 0;
 }
 
+static void ggml_metal_cmd_buf_wait(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf) {
+    if (cmd_buf == nil) {
+        return;
+    }
+    if (!ctx->use_spin_wait || ctx->spin_wait_ns == 0) {
+        [cmd_buf waitUntilCompleted];
+        return;
+    }
+
+    const SEL sel = @selector(status);
+    Class cls = object_getClass(cmd_buf);
+    if (__builtin_expect(cls != ctx->cb_status_cls, 0)) {
+        ctx->cb_status_cls = cls;
+        ctx->cb_status_fn  = (ggml_metal_cb_status_fn) [(NSObject *) cmd_buf methodForSelector:sel];
+    }
+
+    ggml_metal_cb_status_fn fn = ctx->cb_status_fn;
+    if (__builtin_expect(fn == NULL, 0)) {
+        [cmd_buf waitUntilCompleted];
+        return;
+    }
+
+    if (fn(cmd_buf, sel) >= MTLCommandBufferStatusCompleted) {
+        return;
+    }
+
+    const uint64_t t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint32_t spins = 0;
+    while (fn(cmd_buf, sel) < MTLCommandBufferStatusCompleted) {
+#if defined(__aarch64__)
+        __builtin_arm_yield();
+#endif
+        if ((++spins & 4095u) == 0u) {
+            if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_start >= ctx->spin_wait_ns) {
+                [cmd_buf waitUntilCompleted];
+                return;
+            }
+        }
+    }
+}
+
 void ggml_metal_synchronize(ggml_metal_t ctx) {
     const bool do_trace = __builtin_expect(ctx->cb_trace > 0 && ctx->cb_trace_n_cbs > 0, 0);
     const double t_sync_enter = do_trace ? ggml_metal_now_sec() : 0.0;
@@ -361,7 +428,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
 
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
-        [ctx->cmd_buf_last waitUntilCompleted];
+        ggml_metal_cmd_buf_wait(ctx, ctx->cmd_buf_last);
         ctx->cmd_buf_last = nil;
     }
 
@@ -492,6 +559,10 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
             }
 
             MTLCommandBufferStatus status = [cmd_buf status];
+            if (__builtin_expect(status < MTLCommandBufferStatusCompleted, 0)) {
+                [cmd_buf waitUntilCompleted];
+                status = [cmd_buf status];
+            }
             if (status != MTLCommandBufferStatusCompleted) {
                 GGML_LOG_ERROR("%s: error: command buffer %d failed with status %d\n", __func__, cb_idx, (int) status);
                 if (status == MTLCommandBufferStatusError) {
@@ -509,6 +580,10 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
             id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs_ext[i];
 
             MTLCommandBufferStatus status = [cmd_buf status];
+            if (__builtin_expect(status < MTLCommandBufferStatusCompleted, 0)) {
+                [cmd_buf waitUntilCompleted];
+                status = [cmd_buf status];
+            }
             if (status != MTLCommandBufferStatusCompleted) {
                 GGML_LOG_ERROR("%s: error: command buffer %d failed with status %d\n", __func__, (int) i, (int) status);
                 if (status == MTLCommandBufferStatusError) {
