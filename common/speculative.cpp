@@ -215,6 +215,9 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // (optional) implementation-specific counters appended to the statistics line
+    virtual std::string stats_extra() const { return ""; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -2597,6 +2600,285 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 };
 
+// token history shared by every slot of the process, for suffix lookups across requests
+// a negative entry ends a run: -1 stops a reader, -(2 + pos) sends it on to position pos
+struct common_speculative_token_ring {
+    static constexpr int32_t n_key    = 4;  // tokens per hash key
+    static constexpr int32_t n_probe  = 8;  // hash chain entries checked per lookup
+    static constexpr size_t  min_skip = 32; // a stretch this long that the ring already holds is not stored again
+    static constexpr size_t  n_overlap = 12;
+
+    std::vector<llama_token> buf;
+    std::vector<uint32_t>    chain; // per position: previous position with the same key, plus 1
+    std::vector<uint32_t>    head;  // per key bucket: latest position, plus 1
+
+    uint32_t mask    = 0;
+    uint32_t n_total = 0; // position of the next write
+    uint32_t run_beg = 0; // first position of the run being written
+
+    bool enabled() const {
+        return !buf.empty();
+    }
+
+    void init(uint32_t n_tokens) {
+        uint32_t cap = 4096;
+        while (cap < n_tokens && cap < (1u << 24)) {
+            cap <<= 1;
+        }
+        buf.assign(cap, -1);
+        chain.assign(cap, 0);
+        head.assign(cap, 0);
+        mask    = cap - 1;
+        n_total = 0;
+        run_beg = 0;
+    }
+
+    // the ring still holds this position
+    bool valid(uint32_t pos) const {
+        return pos < n_total && n_total - pos <= mask;
+    }
+
+    llama_token at(uint32_t pos) const {
+        return buf[pos & mask];
+    }
+
+    // key of the n_key tokens ending at last[0]
+    static uint32_t key(const llama_token * last) {
+        uint64_t h = 0x9E3779B185EBCA87ull;
+        for (int32_t i = n_key - 1; i >= 0; --i) {
+            h  = (h ^ (uint32_t) last[-i]) * 0xC2B2AE3D27D4EB4Full;
+            h ^= h >> 29;
+        }
+        return (uint32_t) (h >> 20);
+    }
+
+    void push(llama_token t) {
+        if (n_total >= 0x7fff0000u) {
+            init(mask + 1); // positions must fit a jump entry
+        }
+        const uint32_t pos = n_total++;
+        buf  [pos & mask] = t;
+        chain[pos & mask] = 0;
+        if (t < 0) {
+            run_beg = n_total;
+            return;
+        }
+        if (pos - run_beg >= (uint32_t) (n_key - 1)) {
+            llama_token k[n_key];
+            for (int32_t i = 0; i < n_key; ++i) {
+                k[i] = at(pos - (n_key - 1) + i);
+            }
+            uint32_t & h = head[key(k + n_key - 1) & mask];
+            chain[pos & mask] = h;
+            h = pos + 1;
+        }
+    }
+
+    // step to the token after pos, following a jump entry
+    bool next(uint32_t & pos) const {
+        uint32_t p = pos + 1;
+        if (!valid(p)) {
+            return false;
+        }
+        const llama_token t = at(p);
+        if (t < -1) {
+            p = (uint32_t) (-(t + 2));
+            if (!valid(p) || at(p) < 0) {
+                return false;
+            }
+        } else if (t < 0) {
+            return false;
+        }
+        pos = p;
+        return true;
+    }
+
+    // longest match of the suffix ending at s_end[0] (s_end[-j] is the j-th token before it), among the
+    // matches that are followed by at least n_need tokens; the most recent one wins a tie
+    // returns its length and sets pos to where it ends, ambiguous if an equally long one continues differently
+    int32_t find_suffix(const llama_token * s_end, int32_t n_avail, int32_t n_need, uint32_t & pos, bool & ambiguous) const {
+        ambiguous = false;
+        if (!enabled() || n_avail < n_key) {
+            return 0;
+        }
+        int32_t  best = 0;
+        uint32_t e    = head[key(s_end) & mask];
+        for (int32_t i = 0; i < n_probe && e != 0; ++i) {
+            const uint32_t p = e - 1;
+            if (!valid(p)) {
+                break;
+            }
+            int32_t len = 0;
+            while (len < n_avail && (uint32_t) len <= p && valid(p - len) && at(p - len) == s_end[-len]) {
+                ++len;
+            }
+            if (len >= n_key && len >= best) {
+                uint32_t q = p;
+                int32_t  n = 0;
+                while (n < n_need && next(q)) {
+                    ++n;
+                }
+                if (n >= n_need) {
+                    uint32_t a = pos;
+                    uint32_t c = p;
+                    if (len > best) {
+                        best      = len;
+                        pos       = p;
+                        ambiguous = false;
+                    } else if (next(a) && next(c) && at(a) != at(c)) {
+                        ambiguous = true;
+                    }
+                }
+            }
+            const uint32_t e_prev = chain[p & mask];
+            if (e_prev >= e) {
+                break;
+            }
+            e = e_prev;
+        }
+        return best;
+    }
+
+    // forward match of s[0..n), returns its length and sets beg to where it starts
+    size_t find_run(const llama_token * s, size_t n, uint32_t & beg) const {
+        if (n < (size_t) n_key) {
+            return 0;
+        }
+        size_t   best = 0;
+        uint32_t e    = head[key(s + n_key - 1) & mask];
+        for (int32_t i = 0; i < n_probe / 2 && e != 0; ++i) {
+            const uint32_t p = e - 1;
+            if (!valid(p) || p < (uint32_t) (n_key - 1) || !valid(p - (n_key - 1))) {
+                break;
+            }
+            bool ok = true;
+            for (int32_t j = 0; j < n_key && ok; ++j) {
+                ok = at(p - (n_key - 1) + j) == s[j];
+            }
+            if (ok) {
+                size_t   len = n_key;
+                uint32_t q   = p;
+                while (len < n && next(q) && at(q) == s[len]) {
+                    ++len;
+                }
+                if (len > best) {
+                    best = len;
+                    beg  = p - (n_key - 1);
+                }
+                if (best == n) {
+                    break;
+                }
+            }
+            const uint32_t e_prev = chain[p & mask];
+            if (e_prev >= e) {
+                break;
+            }
+            e = e_prev;
+        }
+        return best;
+    }
+
+    // append a token sequence; of its first n_dedup tokens, the stretches that the ring already holds are skipped
+    // a run that follows a skipped stretch starts with its last n_overlap tokens, so a suffix across the seam is found
+    size_t add(const llama_tokens & t, size_t n_dedup) {
+        const size_t n = t.size();
+        n_dedup = std::min(n_dedup, n);
+
+        size_t n_new = 0;
+        bool   open  = false;
+
+        const auto open_run = [&](size_t i) {
+            size_t beg = i;
+            while (beg > 0 && i - beg < n_overlap && t[beg - 1] >= 0) {
+                --beg;
+            }
+            for (size_t j = beg; j < i; ++j) {
+                push(t[j]);
+            }
+            open = true;
+        };
+
+        for (size_t i = 0; i < n; ) {
+            uint32_t beg = 0;
+            const size_t len = i < n_dedup ? find_run(t.data() + i, n_dedup - i, beg) : 0;
+            if (len >= min_skip) {
+                if (!open && i > 0 && t[i - 1] >= 0) {
+                    open_run(i);
+                }
+                if (open) {
+                    push(-(llama_token) (2 + beg));
+                    open = false;
+                }
+                i += len;
+                continue;
+            }
+            if (t[i] >= 0) {
+                if (!open) {
+                    open_run(i);
+                }
+                push(t[i]);
+                ++n_new;
+            } else if (open) {
+                push(-1);
+                open = false;
+            }
+            ++i;
+        }
+        if (open) {
+            push(-1);
+        }
+        return n_new;
+    }
+};
+
+static common_speculative_token_ring & common_speculative_ring() {
+    static common_speculative_token_ring ring;
+    return ring;
+}
+
+// tokenize the text files under path (a file or a directory tree) into the ring, up to n_budget tokens
+static size_t common_speculative_ring_load(
+        common_speculative_token_ring & ring, const llama_vocab * vocab, const std::string & path, size_t n_budget) {
+    namespace fs = std::filesystem;
+
+    size_t n_tokens = 0;
+    auto add_file = [&](const fs::path & file) {
+        std::error_code ec;
+        const auto size = fs::file_size(file, ec);
+        if (ec || size == 0 || size > (1u << 20)) {
+            return;
+        }
+        std::ifstream f(file, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (text.find('\0') != std::string::npos) {
+            return;
+        }
+        const llama_tokens toks = common_tokenize(vocab, text, false, false);
+        ring.add(toks, toks.size());
+        n_tokens += toks.size();
+    };
+
+    std::error_code ec;
+    if (fs::is_regular_file(path, ec)) {
+        add_file(path);
+        return n_tokens;
+    }
+    for (auto it = fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied, ec);
+            !ec && it != fs::recursive_directory_iterator() && n_tokens < n_budget; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (!name.empty() && name[0] == '.') {
+            if (it->is_directory(ec)) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (it->is_regular_file(ec)) {
+            add_file(it->path());
+        }
+    }
+    return n_tokens;
+}
+
 // state of self-speculation (simple implementation, not ngram-map)
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
@@ -2615,6 +2897,18 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     // draft length per streak level 1, 2, ... (LLAMA_SPEC_NGRAM_RAMP=a,b,..), the last one repeats
     std::vector<int32_t> ramp;
 
+    // opt-in cross-request lookup (LLAMA_SPEC_NGRAM_RING=<n_tokens>, LLAMA_SPEC_NGRAM_CORPUS=<path,...>)
+    common_speculative_token_ring * ring = nullptr;
+    // tokens of the running request, they enter the ring when the next one begins
+    // the prompt (first seq_n_prompt tokens) is de-duplicated, the answer is kept whole so that it can be followed again
+    std::vector<llama_tokens> seq_hist;
+    std::vector<size_t>       seq_n_prompt;
+    std::vector<uint8_t>      last_from_ring;
+
+    size_t n_ring_drafts = 0;
+    size_t n_ring_tokens = 0;
+    size_t n_ring_acc    = 0;
+
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
             common_ngram_simple_config config)
@@ -2624,6 +2918,9 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         , cooldown(n_seq, 0)
         , streak(n_seq, 0)
         , last_draft_len(n_seq, 0)
+        , seq_hist(n_seq)
+        , seq_n_prompt(n_seq, 0)
+        , last_from_ring(n_seq, 0)
     {
         if (const char * v = std::getenv("LLAMA_SPEC_NGRAM_ADAPTIVE"); v != nullptr && v[0] != '\0' && v[0] != '0') {
             adaptive_suffix = true;
@@ -2645,17 +2942,44 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             m_max = std::min<int32_t>(m_max, (int32_t) llama_n_rs_seq(ctx_tgt));
         }
 
+        const char * env_ring   = std::getenv("LLAMA_SPEC_NGRAM_RING");
+        const char * env_corpus = std::getenv("LLAMA_SPEC_NGRAM_CORPUS");
+        const bool has_corpus = env_corpus != nullptr && env_corpus[0] != '\0';
+        const int32_t n_ring  = env_ring != nullptr && env_ring[0] != '\0' ? std::atoi(env_ring) : (has_corpus ? 262144 : 0);
+        if (adaptive_suffix && n_ring > 0) {
+            ring = &common_speculative_ring();
+            if (!ring->enabled()) {
+                ring->init((uint32_t) n_ring);
+                if (has_corpus && ctx_tgt != nullptr) {
+                    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx_tgt));
+                    for (const auto & path : string_split<std::string>(env_corpus, ',')) {
+                        const size_t n = common_speculative_ring_load(*ring, vocab, path, (ring->mask + 1) / 2);
+                        SPC_INF("ngram ring: %zu corpus tokens from '%s'\n", n, path.c_str());
+                    }
+                } else if (has_corpus) {
+                    SPC_WRN("%s", "ngram ring: the corpus needs the target context to tokenize, skipping it\n");
+                }
+            }
+            SPC_INF("ngram ring: %u tokens, %u stored\n", ring->mask + 1, ring->n_total);
+        }
+
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d, adaptive=%d, min_draft=%d, m_max=%d\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits,
                 (int) adaptive_suffix, min_draft_len, m_max);
     }
 
-    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             cooldown[seq_id]       = 0;
             streak[seq_id]         = 0;
             last_draft_len[seq_id] = 0;
+
+            if (ring != nullptr) {
+                ring->add(seq_hist[seq_id], seq_n_prompt[seq_id]);
+                seq_hist[seq_id].clear();
+                seq_n_prompt[seq_id] = prompt.size();
+            }
         }
     }
 
@@ -2729,6 +3053,37 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             if (p == p_beg) break;
         }
 
+        // the ring wins with a strictly longer match only, so a request that holds the text itself drafts as without it
+        // both are measured over a longer horizon than the scan above: an earlier answer that the ring
+        // holds then stays the source across its edits, where a copy of the prompt would miss
+        bool     from_ring = false;
+        uint32_t ring_p    = 0;
+        if (ring != nullptr) {
+            constexpr int32_t ring_match_scan = 256;
+            llama_token sfx[ring_match_scan];
+            llama_token * sfx_end = sfx + ring_match_scan - 1;
+            const int32_t n_sfx = (int32_t) std::min<size_t>((size_t) ring_match_scan, cur_len + 1);
+            for (int32_t j = 1; j < n_sfx; ++j) {
+                sfx_end[-j] = tokens[cur_len - j];
+            }
+            sfx_end[0] = sampled;
+
+            bool ring_ambiguous = false;
+            const int32_t ring_len = ring->find_suffix(sfx_end, n_sfx, min_draft_len, ring_p, ring_ambiguous);
+
+            int32_t prompt_len = best_len;
+            if (ring_len > prompt_len && best_len >= max_match_scan) {
+                while (prompt_len < n_sfx && (size_t) prompt_len <= best_p && tokens[best_p - prompt_len] == sfx_end[-prompt_len]) {
+                    ++prompt_len;
+                }
+            }
+            if (ring_len >= n_min && ring_len > prompt_len) {
+                best_len  = ring_len;
+                ambiguous = ring_ambiguous;
+                from_ring = true;
+            }
+        }
+
         if (best_len < n_min) {
             return out;
         }
@@ -2758,18 +3113,29 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             target_len = std::min(m_max, std::max(min_draft_len, 6));
         }
 
-        const size_t avail = cur_len - best_p;
-        const size_t draft_len = std::min<size_t>((size_t) target_len, avail);
-        if (draft_len < (size_t) min_draft_len) {
+        if (from_ring) {
+            uint32_t q = ring_p;
+            while ((int32_t) out.size() < target_len && ring->next(q)) {
+                out.push_back(ring->at(q));
+            }
+        } else {
+            const size_t draft_len = std::min<size_t>((size_t) target_len, cur_len - best_p);
+            for (size_t j = 1; j <= draft_len; ++j) {
+                const size_t idx = best_p + j;
+                out.push_back(idx < cur_len ? tokens[idx] : sampled);
+            }
+        }
+        if (out.size() < (size_t) min_draft_len) {
+            out.clear();
             return out;
         }
 
-        out.reserve(draft_len);
-        for (size_t j = 1; j <= draft_len; ++j) {
-            const size_t idx = best_p + j;
-            out.push_back(idx < cur_len ? tokens[idx] : sampled);
+        last_draft_len[seq_id] = (int32_t) out.size();
+        last_from_ring[seq_id] = from_ring;
+        if (from_ring) {
+            n_ring_drafts++;
+            n_ring_tokens += out.size();
         }
-        last_draft_len[seq_id] = (int32_t) draft_len;
         return out;
     }
 
@@ -2787,6 +3153,12 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             } else {
                 *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
             }
+
+            if (ring != nullptr) {
+                auto & hist = seq_hist[seq_id];
+                hist.assign(dp.prompt->begin(), dp.prompt->end());
+                hist.push_back(dp.id_last);
+            }
         }
     }
 
@@ -2795,6 +3167,9 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             return;
         }
         if (!is_other) {
+            if (last_from_ring[seq_id]) {
+                n_ring_acc += n_accepted;
+            }
             const int32_t ld = last_draft_len[seq_id];
             if (ld >= 4 && (int32_t) n_accepted >= ld - 1) {
                 streak[seq_id]   = std::min(streak[seq_id] + 1, 8);
@@ -2812,6 +3187,14 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 cooldown[seq_id]--;
             }
         }
+    }
+
+    std::string stats_extra() const override {
+        if (ring == nullptr) {
+            return "";
+        }
+        return string_format(", ring: #drafts = %zu, #gen tokens = %zu, #acc tokens = %zu, stored = %u",
+                n_ring_drafts, n_ring_tokens, n_ring_acc, ring->n_total);
     }
 };
 
@@ -4066,7 +4449,7 @@ void common_speculative_print_stats(const common_speculative * spec) {
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
         if (force_inf) {
-            SPC_INF("statistics %16s: #calls(b,g,a) = %4zu %6zu %6zu, #gen drafts = %6zu, #acc drafts = %5zu, #gen tokens = %6zu, #acc tokens = %5zu%s%s\n",
+            SPC_INF("statistics %16s: #calls(b,g,a) = %4zu %6zu %6zu, #gen drafts = %6zu, #acc drafts = %5zu, #gen tokens = %6zu, #acc tokens = %5zu%s%s%s\n",
                     common_speculative_type_to_str(impl->type).c_str(),
                     impl->n_call_begin, impl->n_call_draft, impl->n_call_accept,
                     impl->n_gen_drafts,
@@ -4074,9 +4457,10 @@ void common_speculative_print_stats(const common_speculative * spec) {
                     impl->n_gen_tokens,
                     impl->n_acc_tokens,
                     str_stats.c_str(),
-                    str_perf.c_str());
+                    str_perf.c_str(),
+                    impl->stats_extra().c_str());
         } else {
-            SPC_TRC("statistics %16s: #calls(b,g,a) = %4zu %6zu %6zu, #gen drafts = %6zu, #acc drafts = %5zu, #gen tokens = %6zu, #acc tokens = %5zu%s%s\n",
+            SPC_TRC("statistics %16s: #calls(b,g,a) = %4zu %6zu %6zu, #gen drafts = %6zu, #acc drafts = %5zu, #gen tokens = %6zu, #acc tokens = %5zu%s%s%s\n",
                     common_speculative_type_to_str(impl->type).c_str(),
                     impl->n_call_begin, impl->n_call_draft, impl->n_call_accept,
                     impl->n_gen_drafts,
@@ -4084,7 +4468,8 @@ void common_speculative_print_stats(const common_speculative * spec) {
                     impl->n_gen_tokens,
                     impl->n_acc_tokens,
                     str_stats.c_str(),
-                    str_perf.c_str());
+                    str_perf.c_str(),
+                    impl->stats_extra().c_str());
         }
     }
 }
