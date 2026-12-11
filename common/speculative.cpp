@@ -172,12 +172,322 @@ bool common_speculative_are_compatible(
 
 using common_speculative_draft_params_vec = std::vector<common_speculative_draft_params>;
 
+// Verify width planner (opt-in LLAMA_DFLASH2_DYN_HORIZON=1)
+// picks the draft length k that maximizes E[accepted tokens(k)] / (T_draft + T_verify(k + 1))
+// - acceptance: Beta posterior by draft confidence bin, updated on every verified position
+// - T_verify(M) = load * default(M) * exp(rel(M)): the load follows the last steps and is common to all
+//   batch sizes, rel(M) is learned per size. Only time ratios enter the choice, so a busy machine does not change it
+// the verification itself does not change, so the output stays exact
+// ref: mometal DynHorizon
+struct common_speculative_horizon {
+    static constexpr int32_t n_bins      = 16;
+    static constexpr int32_t n_width_max = 96;
+
+    // LLAMA_DFLASH2_DYN_PARTS=<mask> keeps only some parts (default: all)
+    enum part { PART_WIDTH = 1, PART_SNAP = 2, PART_WEAK = 4 };
+
+    bool enabled = false;
+    int  parts   = PART_WIDTH | PART_SNAP | PART_WEAK;
+    bool sweep   = false; // LLAMA_DFLASH2_DYN_SWEEP=1: cycle the draft length to measure every batch size
+    bool t_fixed = false; // LLAMA_DFLASH2_DYN_TV=<draft ms>,<ms for M = 1>,<ms for M = 2>,...: fixed times, no online update
+
+    float cal_acc[n_bins];
+    float cal_tot[n_bins];
+
+    // rel is learned per batch size up to 8 and per range above: the time steps up after 16, 32 and 64
+    // and is nearly flat in between, so the sizes of a range share one factor
+    static constexpr int32_t n_slots = 13;
+
+    float    t_prior[n_width_max + 1]; // default verify time [ms]
+    float    t_rel  [n_slots];         // log of measured / default, mean 0 over the measured slots
+    uint32_t t_n    [n_slots];
+    float    t_load_log = 0.0f;        // log of the common factor: machine speed and load
+
+    float    t_draft_prior = 7.0f;
+    float    t_draft_rel   = 0.0f;
+    uint32_t n_draft_obs   = 0;
+
+    uint32_t n_sweep = 0;
+
+    // now and then a planned draft takes the least measured length and a snapped draft keeps its length,
+    // or a time curve that differs from the default stays unseen
+    // only while the step clock gives times: it does not with several sequences in a step
+    bool     t_live = false;
+    uint32_t n_plan = 0;
+    mutable uint32_t n_snap = 0;
+
+    // target decodes of a sequence since its last draft: two mean a checkpoint restore and a replay,
+    // the accepted count of that step then includes the target's own token
+    std::vector<int32_t> n_decode;
+    std::vector<uint8_t> seq_seen; // scratch
+
+    // a greedy DFlash-2 drafter runs after the suffix matcher and checks its weak drafts
+    bool has_dflash2 = false;
+    std::vector<llama_tokens> weak_draft; // per seq, set by the suffix matcher and taken by DFlash-2
+    std::vector<int32_t> weak_confirmed;  // per seq, tokens of the weak draft in the draft of DFlash-2
+    size_t n_weak        = 0;
+    size_t n_weak_agreed = 0;
+
+    // chosen draft lengths, for the statistics
+    size_t n_choose[16] = {};
+
+    common_speculative_horizon() {
+        // measured on M1 Pro, Qwen4-35B-A3B IQ2_XS: the time steps up right after 4, 8, 16, 32 and 64
+        static const struct { int32_t m; float ms; } anchors[] = {
+            {  1,  36.0f }, {  2,  52.0f }, {  3,  56.5f }, {  4,  64.7f }, {  5,  71.5f }, {  6,  67.0f },
+            {  7,  72.1f }, {  8,  75.9f }, {  9,  94.6f }, { 16, 133.8f }, { 17, 183.5f }, { 32, 193.0f },
+            { 33, 270.0f }, { 64, 348.0f }, { 65, 384.0f }, { n_width_max, 440.0f },
+        };
+        const int32_t n_anchors = (int32_t) (sizeof(anchors) / sizeof(anchors[0]));
+        t_prior[0] = anchors[0].ms;
+        for (int32_t m = 1, a = 0; m <= n_width_max; ++m) {
+            while (a + 2 < n_anchors && anchors[a + 1].m < m) {
+                a++;
+            }
+            const float f = (float) (m - anchors[a].m) / (float) (anchors[a + 1].m - anchors[a].m);
+            t_prior[m] = anchors[a].ms + std::min(std::max(f, 0.0f), 1.0f) * (anchors[a + 1].ms - anchors[a].ms);
+        }
+        for (int32_t i = 0; i < n_slots; ++i) {
+            t_rel[i] = 0.0f;
+            t_n[i]   = 0;
+        }
+        for (int32_t b = 0; b < n_bins; ++b) {
+            // DFlash-2 is overconfident in the middle of the range
+            const float p  = 1.0f / (1.0f + std::exp(-(-4.0f + 10.0f * ((float) b + 0.5f) / (float) n_bins)));
+            const float p0 = p - 0.5f * p * (1.0f - p);
+            cal_acc[b] = 4.0f * p0;
+            cal_tot[b] = 4.0f;
+        }
+
+        if (const char * v = std::getenv("LLAMA_DFLASH2_DYN_HORIZON"); v != nullptr && v[0] != '\0' && v[0] != '0') {
+            enabled = true;
+        }
+        if (const char * v = std::getenv("LLAMA_DFLASH2_DYN_PARTS"); v != nullptr && v[0] != '\0') {
+            parts = std::atoi(v);
+        }
+        if (const char * v = std::getenv("LLAMA_DFLASH2_DYN_SWEEP"); v != nullptr && v[0] != '\0' && v[0] != '0') {
+            sweep = true;
+        }
+        if (const char * v = std::getenv("LLAMA_DFLASH2_DYN_TV"); v != nullptr && v[0] != '\0') {
+            int32_t m = 0;
+            for (const auto & s : string_split<std::string>(v, ',')) {
+                if (m > n_width_max) {
+                    break;
+                }
+                const float ms = std::max(0.001f, std::strtof(s.c_str(), nullptr));
+                if (m == 0) {
+                    t_draft_prior = ms;
+                } else {
+                    t_prior[m] = ms;
+                }
+                m++;
+            }
+            t_fixed = true;
+        }
+    }
+
+    // bins are uniform in logit(conf) over [-4, 6]
+    static int32_t bin_of(float conf) {
+        // a NaN goes to the lowest bin
+        const float c = conf > 1e-6f ? std::min(conf, 1.0f - 1e-6f) : 1e-6f;
+        const float x = (std::log(c / (1.0f - c)) + 4.0f) / 10.0f;
+        return std::min(n_bins - 1, std::max(0, (int32_t) (x * (float) n_bins)));
+    }
+
+    float p_accept(float conf) const {
+        const int32_t b = bin_of(conf);
+        return std::min(0.995f, std::max(0.02f, cal_acc[b] / std::max(cal_tot[b], 1e-4f)));
+    }
+
+    static int32_t slot_of(int32_t m) {
+        return m <= 8 ? std::max(m, 1) : m <= 16 ? 9 : m <= 32 ? 10 : m <= 64 ? 11 : 12;
+    }
+
+    // verify time of batch size m without the common factor
+    float t_verify(int32_t m) const {
+        m = std::min(std::max(m, 1), n_width_max);
+        const int32_t i = slot_of(m);
+        // a slot with few samples stays close to the default
+        const float n = (float) std::min<uint32_t>(t_n[i], 64);
+        return t_prior[m] * std::exp(t_rel[i] * n / (n + 4.0f));
+    }
+
+    float t_draft() const {
+        return t_draft_prior * std::exp(t_draft_rel);
+    }
+
+    void observe_verify(int32_t m, float ms) {
+        if (t_fixed || m < 1 || m > n_width_max || ms <= 0.0f) {
+            return;
+        }
+        const int32_t slot = slot_of(m);
+
+        // the common factor takes its part first, it has to follow a change of the load
+        float err = std::log(ms / t_prior[m]) - t_rel[slot] - t_load_log;
+        const float d_load = 0.25f * std::min(std::max(err, -0.7f), 0.7f);
+        t_load_log += d_load;
+        err        -= d_load;
+        if (t_n[slot] >= 4) {
+            // one slow step must not move the time of its batch size
+            err = std::min(std::max(err, -0.5f), 0.5f);
+        }
+        // a long mean: the times differ by a few percent only, less than the noise of one step
+        t_rel[slot] += std::max(1.0f / 256.0f, 1.0f / (float) (t_n[slot] + 1)) * err;
+        t_n[slot]++;
+
+        // what all measured slots share belongs to the common factor
+        float num = 0.0f;
+        float den = 0.0f;
+        for (int32_t i = 1; i < n_slots; ++i) {
+            const float w = (float) std::min<uint32_t>(t_n[i], 16);
+            num += w * t_rel[i];
+            den += w;
+        }
+        const float mean = num / den;
+        for (int32_t i = 1; i < n_slots; ++i) {
+            if (t_n[i] > 0) {
+                t_rel[i] -= mean;
+            }
+        }
+        t_load_log += mean;
+    }
+
+    void observe_draft(float ms) {
+        if (t_fixed || ms <= 0.0f) {
+            return;
+        }
+        float err = std::log(ms / t_draft_prior) - t_draft_rel - t_load_log;
+        if (n_draft_obs >= 4) {
+            err = std::min(std::max(err, -0.5f), 0.5f);
+        }
+        t_draft_rel += std::max(1.0f / 256.0f, 1.0f / (float) (n_draft_obs + 1)) * err;
+        n_draft_obs++;
+    }
+
+    bool plans_width() const { return sweep || (enabled && (parts & PART_WIDTH)); }
+    bool checks_weak() const { return enabled && has_dflash2 && (parts & PART_WEAK) && (parts & PART_WIDTH); }
+
+    // confs[j]: confidence of draft token j given that the tokens before it were accepted
+    // a draft has no tokens or at least k_min
+    int32_t choose_k(int32_t k_max, int32_t k_min, const float * confs) {
+        int32_t best_k = 0;
+        if (sweep) {
+            best_k = (int32_t) (n_sweep++ % (uint32_t) (k_max + 1));
+        } else {
+            // no draft: one token for one single-token decode
+            const float t_dft = t_draft();
+            float best_rate = 1.0f / (t_dft + t_verify(1));
+            float surv      = 1.0f;
+            float n_exp     = 1.0f;
+            for (int32_t k = 1; k <= k_max; ++k) {
+                surv  *= p_accept(confs[k - 1]);
+                n_exp += surv;
+                const float rate = n_exp / (t_dft + t_verify(k + 1));
+                if (k >= k_min && rate > best_rate) {
+                    best_rate = rate;
+                    best_k    = k;
+                }
+            }
+            const int32_t k_first = std::max(1, k_min);
+            if (!t_fixed && t_live && k_max >= k_first) {
+                int32_t k_least = k_first;
+                for (int32_t k = k_first + 1; k <= k_max; ++k) {
+                    if (t_n[slot_of(k + 1)] <= t_n[slot_of(k_least + 1)]) {
+                        k_least = k;
+                    }
+                }
+                // often until every length has a few samples, seldom after
+                if (++n_plan % (t_n[slot_of(k_least + 1)] < 8 ? 16 : 128) == 0) {
+                    best_k = k_least;
+                }
+            }
+        }
+        if (best_k < k_min) {
+            best_k = 0;
+        }
+        n_choose[std::min(best_k, 15)]++;
+        return best_k;
+    }
+
+    // n_ver draft tokens were verified and the first n_acc of them accepted
+    void observe_accept(int32_t n_ver, int32_t n_acc, const float * confs) {
+        const int32_t n_obs = std::min(n_ver, n_acc + 1);
+        for (int32_t j = 0; j < n_obs; ++j) {
+            const int32_t b = bin_of(confs[j]);
+            cal_acc[b] = cal_acc[b] * 0.99f + (j < n_acc ? 1.0f : 0.0f);
+            cal_tot[b] = cal_tot[b] * 0.99f + 1.0f;
+        }
+    }
+
+    // longest draft of at most len tokens whose batch does not sit just after a step of the verify time
+    // p_tok: acceptance of one token given that the tokens before it were accepted
+    int32_t snap_len(int32_t len, float p_tok) const {
+        if (!enabled || !(parts & PART_SNAP) || len <= 1) {
+            return len;
+        }
+        int32_t best_len  = len;
+        float   best_rate = 0.0f;
+        float   surv      = 1.0f;
+        float   n_exp     = 1.0f;
+        for (int32_t k = 1; k <= len; ++k) {
+            surv  *= p_tok;
+            n_exp += surv;
+            // only the tail may be cut: a short draft is the choice of the caller
+            if (2 * k < len) {
+                continue;
+            }
+            const float rate = n_exp / t_verify(k + 1);
+            if (rate >= best_rate) {
+                best_rate = rate;
+                best_len  = k;
+            }
+        }
+        if (best_len < len && !t_fixed) {
+            // keep the length at cut number 8, 16, 32, ..: its time is measured, a step that is gone ends the cuts
+            n_snap++;
+            if (n_snap >= 8 && (n_snap & (n_snap - 1)) == 0) {
+                return len;
+            }
+        }
+        return best_len;
+    }
+
+    std::string stats() const {
+        if (!enabled && !sweep) {
+            return "";
+        }
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1);
+        oss << "horizon: common time factor = " << std::setprecision(2) << std::exp(t_load_log) << std::setprecision(1);
+        oss << ", times without it: draft = " << t_draft() << " ms, verify [ms] by batch size =";
+        static const int32_t m_shown[] = { 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 65 };
+        for (const int32_t m : m_shown) {
+            oss << " " << m << ":" << t_verify(m) << "(" << t_n[slot_of(m)] << ")";
+        }
+        oss << ", draft length counts =";
+        for (int32_t k = 0; k < 16; ++k) {
+            if (n_choose[k] > 0) {
+                oss << " " << k << ":" << n_choose[k];
+            }
+        }
+        oss << std::setprecision(2) << ", acceptance by confidence bin =";
+        for (int32_t b = 0; b < n_bins; ++b) {
+            oss << " " << cal_acc[b] / std::max(cal_tot[b], 1e-4f);
+        }
+        oss << ", weak suffix drafts = " << n_weak << " (" << n_weak_agreed << " confirmed)";
+        return oss.str();
+    }
+};
+
 // state of an implementation of speculative decoding
 //
 // each implementation has a unique type and a state that is implementation-specific
 // in a subclass of common_speculative_impl
 struct common_speculative_impl {
     const common_speculative_type type;
+
+    // shared verify width planner, owned by common_speculative
+    common_speculative_horizon * horizon = nullptr;
 
     uint32_t n_seq;
     int32_t n_max; // maximum draft length after implementation-specific limits
@@ -1695,12 +2005,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     };
     std::vector<trace_entry> trace_pending;
 
+    // last greedy walk of a sequence, kept for the verify width planner
+    struct walk_state {
+        llama_pos pos0    = -1; // -1: no walk
+        int32_t   n_draft = 0;  // draft tokens handed to the target
+        int32_t   n_ver   = 0;  // of them, tokens of the walk
+        int32_t   n_acc   = -1; // accepted draft tokens, -1 until known
+        std::vector<llama_token> tok;
+        std::vector<float>       conf;
+    };
+    std::vector<walk_state> walks;
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        walks.resize(n_seq);
 
         if (const char * v = std::getenv("LLAMA_DFLASH2_CUM_PMIN"); v != nullptr && v[0] != '\0') {
             cum_p_min = std::strtof(v, nullptr);
@@ -1728,6 +2050,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            walks[seq_id].pos0   = -1;
             if (seq_id == 0) {
                 trace_pending.clear();
                 if (!trace_path.empty()) {
@@ -1747,6 +2070,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        const int64_t t_draft_beg = ggml_time_us();
+        int32_t n_drafting = 0;
+
         batch.clear();
 
         // build one batch holding every drafting sequence's noise block into a single decode
@@ -1761,6 +2087,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             }
 
             common_sampler_reset(smpls[seq_id].get());
+            n_drafting++;
 
             const int32_t n = (int32_t) dp.pos0;
 
@@ -1895,6 +2222,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
 
+            // the planner needs the whole walk, it cuts the draft after it
+            const bool plan = !sample && horizon != nullptr && horizon->plans_width();
+            auto & walk = walks[seq_id];
+            if (plan) {
+                // the token that the target sampled after a fully accepted draft checks one more walk token
+                if (walk.pos0 >= 0 && walk.n_acc == walk.n_draft && walk.n_draft == walk.n_ver &&
+                        walk.n_ver < (int32_t) walk.tok.size() && dp.pos0 == walk.pos0 + walk.n_draft + 1) {
+                    const float conf = walk.conf[walk.n_ver];
+                    horizon->observe_accept(1, walk.tok[walk.n_ver] == dp.id_last ? 1 : 0, &conf);
+                }
+                walk.tok.clear();
+                walk.conf.clear();
+            }
+            walk.pos0 = -1;
+
             int32_t predecessor = 0;
             float   cum_prob    = 1.0f;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -1904,7 +2246,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || cum_p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || cum_p_min > 0.0f || sample || plan) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1917,7 +2259,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         break;
                     }
                     cum_prob *= p_top1;
-                    if (cum_p_min > 0.0f && i > adapt_n_min && cum_prob < cum_p_min) {
+                    if (plan) {
+                        walk.tok.push_back((llama_token) row[predecessor]);
+                        walk.conf.push_back(p_top1);
+                    } else if (cum_p_min > 0.0f && i > adapt_n_min && cum_prob < cum_p_min) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -1951,13 +2296,72 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 result.push_back((llama_token) row[predecessor]);
             }
 
-            if (result.size() < (size_t) params.n_min) {
+            if (plan) {
+                const int32_t n_walk  = (int32_t) result.size();
+                const int32_t n_limit = dp.n_max > 0 ? std::min(n_walk, dp.n_max) : n_walk;
+
+                // a weak suffix draft is used only when the walk gives the same tokens over the block
+                // a walk that p_min cut short confirms nothing
+                auto & weak = horizon->weak_draft[seq_id];
+                const int32_t n_cmp = std::min(n_block_tokens - 1, (int32_t) weak.size());
+                const bool confirmed = n_cmp > 0 && n_walk >= n_cmp && std::equal(weak.begin(), weak.begin() + n_cmp, result.begin());
+                if (!weak.empty()) {
+                    horizon->n_weak++;
+                    horizon->n_weak_agreed += confirmed ? 1 : 0;
+                }
+
+                int32_t n_draft = horizon->choose_k(n_limit, params.n_min, walk.conf.data());
+                if (confirmed && n_cmp <= n_limit) {
+                    n_draft = std::max(n_draft, n_cmp);
+                }
+                result.resize(n_draft);
+                walk.n_ver = n_draft;
+                if (confirmed && n_draft == n_walk && weak.size() > result.size()) {
+                    // the copy goes on past the block
+                    result = weak;
+                    if (dp.n_max > 0 && (int32_t) result.size() > dp.n_max) {
+                        result.resize(dp.n_max);
+                    }
+                }
+                horizon->weak_confirmed[seq_id] = confirmed ? std::min((int32_t) weak.size(), (int32_t) result.size()) : 0;
+                weak.clear();
+
+                walk.pos0    = dp.pos0;
+                walk.n_draft = (int32_t) result.size();
+                walk.n_acc   = walk.n_draft == 0 ? 0 : -1;
+            }
+
+            // the planner already keeps to n_min
+            if (!plan && result.size() < (size_t) params.n_min) {
                 result.clear();
                 if (sample) {
                     dp.result_q->clear();
                 }
             }
         }
+
+        if (horizon != nullptr && n_drafting == 1) {
+            horizon->observe_draft((float) (ggml_time_us() - t_draft_beg) / 1000.0f);
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        auto & walk = walks[seq_id];
+        if (is_other || horizon == nullptr || walk.pos0 < 0) {
+            walk.pos0 = -1;
+            return;
+        }
+        if (horizon->n_decode[seq_id] > 1) {
+            // after a restore the count includes the target's own token, and the next draft starts behind it
+            horizon->observe_accept(walk.n_ver, std::max(0, (int32_t) n_accepted - 1), walk.conf.data());
+            walk.pos0 = -1;
+            return;
+        }
+        walk.n_acc = n_accepted;
+        horizon->observe_accept(walk.n_ver, n_accepted, walk.conf.data());
     }
 
     std::string stats_extra() const override {
@@ -3746,6 +4150,7 @@ struct common_speculative {
     std::vector<double> synth_probs;
 
     common_speculative_step_clock clock;
+    common_speculative_horizon    horizon;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -4348,7 +4753,19 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
         /* .clock       = */ {},
+        /* .horizon     = */ {},
     });
+
+    result->horizon.weak_draft.resize(n_seq);
+    result->horizon.weak_confirmed.assign(n_seq, 0);
+    result->horizon.n_decode.assign(n_seq, 0);
+    for (auto & impl : result->impls) {
+        impl->horizon = &result->horizon;
+        // a sampling DFlash-2 does not plan its width and takes no weak drafts
+        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 && !params.draft.probabilistic) {
+            result->horizon.has_dflash2 = true;
+        }
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -4435,6 +4852,18 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
         clock.n_process++;
     }
 
+    auto & horizon = spec->horizon;
+    if (horizon.plans_width()) {
+        horizon.seq_seen.assign(horizon.n_decode.size(), 0);
+        for (int32_t k = 0; k < (int32_t) batch.size(); ++k) {
+            const llama_seq_id seq_id = batch.tokens[k].seq_id;
+            if (seq_id >= 0 && seq_id < (llama_seq_id) horizon.seq_seen.size() && !horizon.seq_seen[seq_id]) {
+                horizon.seq_seen[seq_id] = 1;
+                horizon.n_decode[seq_id]++;
+            }
+        }
+    }
+
     return result;
 }
 
@@ -4470,9 +4899,20 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+        if (dparams[seq_id].drafting) {
+            spec->horizon.weak_confirmed[seq_id] = 0;
+            spec->horizon.n_decode[seq_id]       = 0;
+        }
+    }
+
     {
         int32_t width = 0;
-        spec->clock.close(seq_single, t_draft_beg, width);
+        const float t_verify_ms = spec->clock.close(seq_single, t_draft_beg, width);
+        if (t_verify_ms > 0.0f) {
+            spec->horizon.observe_verify(width, t_verify_ms);
+        }
+        spec->horizon.t_live = t_verify_ms > 0.0f;
     }
 
     for (auto & impl : spec->impls) {
@@ -4539,6 +4979,10 @@ void common_speculative_draft(common_speculative * spec) {
         if (dp.drafting) {
             dp.drafting = false;
         }
+    }
+
+    for (auto & weak : spec->horizon.weak_draft) {
+        weak.clear();
     }
 
     spec->clock.start(seq_single, seq_single >= 0 ? (int32_t) dparams[seq_single].result->size() : 0,
@@ -4675,4 +5119,9 @@ void common_speculative_print_stats(const common_speculative * spec) {
     }
 
     spec->clock.print();
+
+    const std::string str_horizon = spec->horizon.stats();
+    if (!str_horizon.empty()) {
+        LOG_INF("spec %s\n", str_horizon.c_str());
+    }
 }
