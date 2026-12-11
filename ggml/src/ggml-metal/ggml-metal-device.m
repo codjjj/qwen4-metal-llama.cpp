@@ -1706,7 +1706,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
     // never allow silent CPU offload or unsupported op/dtype dispatch on transposed Q5_K layouts.
     for (int i = 0; i < GGML_MAX_SRC; ++i) {
         const struct ggml_tensor * s = op->src[i];
-        if (!s) {
+        if (!s || s->type != GGML_TYPE_Q5_K) {
             continue;
         }
         const bool is_dn = ggml_metal_name_ends_with_m(s, ".q5kp4_dn");

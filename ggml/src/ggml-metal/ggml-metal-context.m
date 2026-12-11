@@ -1437,7 +1437,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             if (ctx->n_nodes_chunk <= 0 && !safe_chunk && gf->n_nodes > 512) {
                 for (int i = 0; i < gf->n_nodes; ++i) {
                     const struct ggml_tensor * node = gf->nodes[i];
-                    if ((node->op == GGML_OP_MUL_MAT    && node->ne[1] >= 128) ||
+                    if ((node->op == GGML_OP_MUL_MAT    && node->src[0] != NULL && ggml_is_quantized(node->src[0]->type) && node->ne[1] >= 128) ||
                         (node->op == GGML_OP_MUL_MAT_ID && node->ne[2] >= 128)) {
                         safe_chunk = true;
                         break;
