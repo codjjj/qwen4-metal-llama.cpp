@@ -90,10 +90,11 @@ bool ggml_metal_op_mul_mat_id_use_iq_grp(const struct ggml_tensor * op, bool has
         return false;
     }
 
-    // Hybrid NTILE=8 grouped Register-MMA + fused SwiGLU beats ungrouped mul_mv_id from ne21 >= 6
-    // and beats stock BN=32 mul_mm_id while mean tokens/expert <= 8 (above that, stock BN=32 wins
-    // on weight-load amortization while still benefiting from parallel map0).
-    return ne21 >= 6 && ne20 * ne21 <= 8 * ne02;
+    // Hybrid dynamic-FM (NTILE=8/16/32) grouped Register-MMA + fused SwiGLU beats ungrouped
+    // mul_mv_id from ne21 >= 3 (at ne21 == 2, fast half4 y16/y32 mul_mv_id avoids map0+zero+barrier
+    // overhead; from ne21 >= 3, 51-89% multi-token reuse makes hybrid iq_grp strictly faster) and
+    // beats stock BN=32 mul_mm_id while mean tokens/expert <= 8.
+    return ne21 >= 3 && ne20 * ne21 <= 8 * ne02;
 }
 
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {

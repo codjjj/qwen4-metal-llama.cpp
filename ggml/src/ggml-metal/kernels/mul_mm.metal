@@ -268,6 +268,16 @@ kernel void kernel_mul_mm(
 }
 
 
+// Dynamic hybrid tile width for IQ grouped Register-MMA (must match FM_MAX in ggml-metal-device.cpp):
+//   ne21 <= 11 -> NTILE= 8 (FM_MAX=1: NT=2, th_max=704, zero cliff at M=8->9!)
+//   ne21 <= 36 -> NTILE=16 (FM_MAX=2: NT=2 for nr1<=8 / NT=1,RO=2 for nr1>8, th_max=576, zero cliffs at M=16->17 & M=32->33!)
+//   ne21 >  36 -> NTILE=32 (FM_MAX=4: NT=2, single-pass up to 32 tokens/expert for M=64..256)
+inline uint32_t iq_grp_hybrid_ntile(int ne21) {
+    if (ne21 <= 11) return  8u;
+    if (ne21 <= 36) return 16u;
+    return 32u;
+}
+
 template<short ne20> // n_expert_used
 kernel void kernel_mul_mm_id_map0(
         constant ggml_metal_kargs_mul_mm_id_map0 & args,
@@ -334,9 +344,10 @@ kernel void kernel_mul_mm_id_map0(
         threadgroup uint32_t * sg_a    = cnt + nsg;
         threadgroup uint32_t * sg_b    = cnt + 2*nsg;
 
+        const uint32_t ntile   = FC_mul_mm_id_map0_hybrid ? iq_grp_hybrid_ntile(args.ne21) : 32u;
         const uint32_t my_span = n_all + 1;
-        const uint32_t my_b    = FC_mul_mm_id_map0_hybrid ? (((n_all & 7u) == 1u) ? 1u : 0u) : 0u;
-        const uint32_t my_a    = FC_mul_mm_id_map0_hybrid ? ((n_all + 7u)/8u - my_b) : ((n_all + 31u)/32u);
+        const uint32_t my_b    = FC_mul_mm_id_map0_hybrid ? (((n_all & (ntile - 1u)) == 1u) ? 1u : 0u) : 0u;
+        const uint32_t my_a    = FC_mul_mm_id_map0_hybrid ? ((n_all + ntile - 1u)/ntile - my_b) : ((n_all + 31u)/32u);
 
         const uint32_t p_base = simd_prefix_exclusive_sum(my_span);
         const uint32_t p_a    = simd_prefix_exclusive_sum(my_a);
@@ -387,7 +398,7 @@ kernel void kernel_mul_mm_id_map0(
 
         if (n_all > 0) {
             if (FC_mul_mm_id_map0_hybrid) {
-                constexpr uint32_t NTILE = 8;
+                const uint32_t NTILE = iq_grp_hybrid_ntile(args.ne21);
                 const uint32_t max_tiles = (uint32_t) args.max_tiles;
                 uint32_t mi = my_a0;
                 for (uint32_t k = 0; k < n_all; k += NTILE) {
@@ -422,7 +433,7 @@ kernel void kernel_mul_mm_id_map0(
 
         if (tpitg == 0) {
             if (FC_mul_mm_id_map0_hybrid) {
-                constexpr uint32_t NTILE = 8;
+                const uint32_t NTILE = iq_grp_hybrid_ntile(args.ne21);
                 const uint32_t max_tiles = (uint32_t) args.max_tiles;
 
                 uint32_t base   = 0;
@@ -1247,27 +1258,28 @@ inline void iq_grp_deq_part(
         threadgroup const char * shmem,
         thread half4 & w0,
         thread half4 & w1) {
-    const ushort4 sh  = (part == 0) ? ushort4(15, 14, 13, 12) : ushort4(11, 10, 9, 8);
-    const ushort4 sm0 = (ushort4((ushort) m.sg0) << sh) & 0x8000u;
-    const ushort4 sm1 = (ushort4((ushort) m.sg1) << sh) & 0x8000u;
+    const uint s0 = (part == 0) ? (uint) m.sg0 : ((uint) m.sg0 >> 4);
+    const uint s1 = (part == 0) ? (uint) m.sg1 : ((uint) m.sg1 >> 4);
     if (IQ_KIND == 1) {
         threadgroup const half4 * slut = (threadgroup const half4 *) shmem;
-        const uint b0 = (part == 0) ? m.idx0 : m.idx2;
-        const uint b1 = (part == 0) ? m.idx1 : m.idx3;
-        w0 = as_type<half4>(as_type<ushort4>(slut[b0]) ^ sm0) * m.sc;
-        w1 = as_type<half4>(as_type<ushort4>(slut[b1]) ^ sm1) * m.sc;
+        const half4 v0 = slut[(part == 0) ? m.idx0 : m.idx2];
+        const half4 v1 = slut[(part == 0) ? m.idx1 : m.idx3];
+        w0 = select(v0, -v0, bool4(s0 & 1u, s0 & 2u, s0 & 4u, s0 & 8u)) * m.sc;
+        w1 = select(v1, -v1, bool4(s1 & 1u, s1 & 2u, s1 & 4u, s1 & 8u)) * m.sc;
     } else if (H4_LUT) {
         threadgroup const half4 * slut = (threadgroup const half4 *) shmem;
-        w0 = as_type<half4>(as_type<ushort4>(slut[((uint) m.idx0 << 1) + part]) ^ sm0) * m.sc;
-        w1 = as_type<half4>(as_type<ushort4>(slut[((uint) m.idx1 << 1) + part]) ^ sm1) * m.sc;
+        const half4 v0 = slut[((uint) m.idx0 << 1) + part];
+        const half4 v1 = slut[((uint) m.idx1 << 1) + part];
+        w0 = select(v0, -v0, bool4(s0 & 1u, s0 & 2u, s0 & 4u, s0 & 8u)) * m.sc;
+        w1 = select(v1, -v1, bool4(s1 & 1u, s1 & 2u, s1 & 4u, s1 & 8u)) * m.sc;
     } else {
         threadgroup const uint64_t * svalues = (threadgroup const uint64_t *) shmem;
         const uint64_t g0 = svalues[m.idx0];
         const uint64_t g1 = svalues[m.idx1];
-        const uchar4 c0 = as_type<uchar4>(part == 0 ? (uint32_t) g0 : (uint32_t)(g0 >> 32));
-        const uchar4 c1 = as_type<uchar4>(part == 0 ? (uint32_t) g1 : (uint32_t)(g1 >> 32));
-        w0 = as_type<half4>(as_type<ushort4>(half4(c0)) ^ sm0) * m.sc;
-        w1 = as_type<half4>(as_type<ushort4>(half4(c1)) ^ sm1) * m.sc;
+        const half4 v0 = half4(as_type<uchar4>(part == 0 ? (uint32_t) g0 : (uint32_t)(g0 >> 32)));
+        const half4 v1 = half4(as_type<uchar4>(part == 0 ? (uint32_t) g1 : (uint32_t)(g1 >> 32)));
+        w0 = select(v0, -v0, bool4(s0 & 1u, s0 & 2u, s0 & 4u, s0 & 8u)) * m.sc;
+        w1 = select(v1, -v1, bool4(s1 & 1u, s1 & 2u, s1 & 4u, s1 & 8u)) * m.sc;
     }
 }
 
@@ -1276,7 +1288,152 @@ constexpr inline uint iq_grp_blk_bytes() {
     return (IQ_KIND == 0) ? sizeof(block_iq2_xs) : ((IQ_KIND == 1) ? sizeof(block_iq3_xxs) : sizeof(block_iq2_s));
 }
 
-template<int IQ_KIND, short NT, short NSG, bool FUSED, bool H4_LUT>
+template<int IQ_KIND, short NT, short R_OUTER, bool FUSED, bool H4_LUT, short FM>
+inline void iq_grp_run(
+        constant ggml_metal_kargs_mul_mm_id & args,
+        device const char * g_mat,
+        device const char * u_mat,
+        device const char * src1,
+        device const int32_t * ids_i32,
+        device       char * dst,
+        threadgroup const char * shmem,
+        int   idb,
+        short nr1,
+        int   r0_base,
+        short fm,
+        short fn) {
+    device const float4 * src1_f4 = (device const float4 *) src1 + 2*fm;
+    uint32_t y0_off[FM];
+    uint32_t y1_off[FM];
+    FOR_UNROLL (short f = 0; f < FM; ++f) {
+        const int   id0   = ids_i32[idb + min((short)(8*f + fn),     (short)(nr1 - 1))];
+        const int   id1   = ids_i32[idb + min((short)(8*f + fn + 1), (short)(nr1 - 1))];
+        const short i11_0 = (id0 % args.ne20) % args.ne11;
+        const int   idt0  = id0 / args.ne20;
+        const short i11_1 = (id1 % args.ne20) % args.ne11;
+        const int   idt1  = id1 / args.ne20;
+        y0_off[f] = (uint32_t)(((uint64_t) idt0 * args.nb12 + (uint64_t) i11_0 * args.nb11) >> 4);
+        y1_off[f] = (uint32_t)(((uint64_t) idt1 * args.nb12 + (uint64_t) i11_1 * args.nb11) >> 4);
+    }
+
+    const int   nblk     = args.ne00 >> 8;
+    const short fn_half  = fn >> 1;
+    constexpr uint BLK_B = iq_grp_blk_bytes<IQ_KIND>();
+    constexpr float post = (IQ_KIND == 1) ? 0.25f : 0.125f;
+
+    for (short ro = 0; ro < R_OUTER; ++ro) {
+        const int r0_sg = r0_base + ro * (8 * NT);
+        if (r0_sg >= args.ne0) {
+            break;
+        }
+
+        float acc_g[NT][FM][2];
+        float acc_u[FUSED ? NT : 1][FUSED ? FM : 1][2];
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            FOR_UNROLL (short f = 0; f < FM; ++f) {
+                acc_g[t][f][0] = 0.0f;
+                acc_g[t][f][1] = 0.0f;
+                if (FUSED) {
+                    acc_u[t][f][0] = 0.0f;
+                    acc_u[t][f][1] = 0.0f;
+                }
+            }
+        }
+
+        for (int iblk = 0; iblk < nblk; ++iblk) {
+            for (short pass = 0; pass < (FUSED ? 2 : 1); ++pass) {
+                device const char * mat = (pass == 0) ? g_mat : u_mat;
+
+                simdgroup_float8x8 mp[NT][FM];
+                FOR_UNROLL (short t = 0; t < NT; ++t) {
+                    FOR_UNROLL (short f = 0; f < FM; ++f) {
+                        mp[t][f] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+                    }
+                }
+
+                for (short gs = 0; gs < 4; ++gs) {
+                    const int   g  = (iblk << 2) + gs;
+                    const short il = (gs << 2) + fn_half;
+
+                    iq_grp_meta meta[NT];
+                    FOR_UNROLL (short t = 0; t < NT; ++t) {
+                        const int r = min(r0_sg + 8*t + fm, args.ne0 - 1);
+                        meta[t] = iq_grp_load_meta<IQ_KIND>(mat + (uint64_t) r * args.nb01 + (uint64_t) iblk * BLK_B, il);
+                    }
+
+                    FOR_UNROLL (short part = 0; part < 2; ++part) {
+                        half4 w0[NT], w1[NT];
+                        FOR_UNROLL (short t = 0; t < NT; ++t) {
+                            iq_grp_deq_part<IQ_KIND, H4_LUT>(meta[t], part, shmem, w0[t], w1[t]);
+                        }
+
+                        FOR_UNROLL (short f = 0; f < FM; ++f) {
+                            const float4 a = src1_f4[y0_off[f] + 16*g + part];
+                            const float4 b = src1_f4[y1_off[f] + 16*g + part];
+                            FOR_UNROLL (short s = 0; s < 4; ++s) {
+                                simdgroup_float8x8 mb;
+                                mb.thread_elements()[0] = a[s];
+                                mb.thread_elements()[1] = b[s];
+                                FOR_UNROLL (short t = 0; t < NT; ++t) {
+                                    simdgroup_half8x8 ma;
+                                    ma.thread_elements()[0] = w0[t][s];
+                                    ma.thread_elements()[1] = w1[t][s];
+                                    simdgroup_multiply_accumulate(mp[t][f], ma, mb, mp[t][f]);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                FOR_UNROLL (short t = 0; t < NT; ++t) {
+                    const int r = min(r0_sg + 8*t + fm, args.ne0 - 1);
+                    const float df = (float)(*(device const half *)(mat + (uint64_t) r * args.nb01 + (uint64_t) iblk * BLK_B));
+                    FOR_UNROLL (short f = 0; f < FM; ++f) {
+                        if (!FUSED || pass == 0) {
+                            acc_g[t][f][0] = fma(df, mp[t][f].thread_elements()[0], acc_g[t][f][0]);
+                            acc_g[t][f][1] = fma(df, mp[t][f].thread_elements()[1], acc_g[t][f][1]);
+                        } else {
+                            acc_u[t][f][0] = fma(df, mp[t][f].thread_elements()[0], acc_u[t][f][0]);
+                            acc_u[t][f][1] = fma(df, mp[t][f].thread_elements()[1], acc_u[t][f][1]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Re-read token ids in epilogue to avoid keeping 4*FM integer registers live across the K loop.
+        FOR_UNROLL (short f = 0; f < FM; ++f) {
+            if (8*f + fn < nr1) {
+                const int   id0  = ids_i32[idb + 8*f + fn];
+                const short ide0 = id0 % args.ne20;
+                const int   idt0 = id0 / args.ne20;
+                device float * d0 = (device float *) dst + (uint64_t) ide0 * args.ne0 + (uint64_t) idt0 * args.ne1 * args.ne0;
+                FOR_UNROLL (short t = 0; t < NT; ++t) {
+                    const int r = r0_sg + 8*t + fm;
+                    if (r < args.ne0) {
+                        const float g = acc_g[t][f][0] * post;
+                        d0[r] = FUSED ? ((g / (1.0f + exp(-g))) * (acc_u[t][f][0] * post)) : g;
+                    }
+                }
+            }
+            if (8*f + fn + 1 < nr1) {
+                const int   id1  = ids_i32[idb + 8*f + fn + 1];
+                const short ide1 = id1 % args.ne20;
+                const int   idt1 = id1 / args.ne20;
+                device float * d1 = (device float *) dst + (uint64_t) ide1 * args.ne0 + (uint64_t) idt1 * args.ne1 * args.ne0;
+                FOR_UNROLL (short t = 0; t < NT; ++t) {
+                    const int r = r0_sg + 8*t + fm;
+                    if (r < args.ne0) {
+                        const float g = acc_g[t][f][1] * post;
+                        d1[r] = FUSED ? ((g / (1.0f + exp(-g))) * (acc_u[t][f][1] * post)) : g;
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<int IQ_KIND, short NT, short NSG, short R_OUTER, bool FUSED, bool H4_LUT, short FM_MAX>
 kernel void kernel_mul_mm_id_iq_grp(
         constant ggml_metal_kargs_mul_mm_id & args,
         device const char * src0_gate,
@@ -1301,135 +1458,77 @@ kernel void kernel_mul_mm_id_iq_grp(
     const int   idb = (int)   tpe_u32[3 + 3*tile + 1];
     const short nr1 = (short) tpe_u32[3 + 3*tile + 2];
 
-    const short fm    = iq_grp_mma_fm(tiisg);
-    const short fn    = iq_grp_mma_fn(tiisg);
-    const int   r0_sg = (tgpig.y * NSG + sgitg) * (8 * NT);
-    if (r0_sg >= args.ne0) {
+    const short fm      = iq_grp_mma_fm(tiisg);
+    const short fn      = iq_grp_mma_fn(tiisg);
+    const int   r0_base = (tgpig.y * NSG + sgitg) * (8 * NT * R_OUTER);
+    if (r0_base >= args.ne0) {
         return;
     }
 
-    device const char * g_mat = src0_gate + (uint64_t) im * args.nb02;
-    device const char * u_mat = FUSED ? (src0_up + (uint64_t) im * args.nb02) : g_mat;
-
+    device const char    * g_mat   = src0_gate + (uint64_t) im * args.nb02;
+    device const char    * u_mat   = FUSED ? (src0_up + (uint64_t) im * args.nb02) : g_mat;
     device const int32_t * ids_i32 = (device const int32_t *) hids;
-    const int id0 = ids_i32[idb + min((short) fn,       (short)(nr1 - 1))];
-    const int id1 = ids_i32[idb + min((short)(fn + 1),  (short)(nr1 - 1))];
 
-    const short ide0 = id0 % args.ne20;
-    const int   idt0 = id0 / args.ne20;
-    const short ide1 = id1 % args.ne20;
-    const int   idt1 = id1 / args.ne20;
-
-    const short i11_0 = ide0 % args.ne11;
-    const short i11_1 = ide1 % args.ne11;
-
-    device const float4 * y0 = (device const float4 *)(src1 + (uint64_t) idt0 * args.nb12 + (uint64_t) i11_0 * args.nb11) + 2*fm;
-    device const float4 * y1 = (device const float4 *)(src1 + (uint64_t) idt1 * args.nb12 + (uint64_t) i11_1 * args.nb11) + 2*fm;
-
-    float acc_g[NT][2];
-    float acc_u[FUSED ? NT : 1][2];
-    FOR_UNROLL (short t = 0; t < NT; ++t) {
-        acc_g[t][0] = 0.0f;
-        acc_g[t][1] = 0.0f;
-        if (FUSED) {
-            acc_u[t][0] = 0.0f;
-            acc_u[t][1] = 0.0f;
+    // Dynamic active-row fragment dispatch (Splash-M1 moe_mma_live_rows pattern):
+    // nr1 is uniform across the threadgroup, so inactive 8-row fragments execute zero MMAs.
+    // For FM_MAX=2 (NT=1, RO=2/4), nr1<=8 uses NT=2, RO/2 (same rows/SG, full MMA ILP!).
+    constexpr short NT_FM1 = (NT == 1 && R_OUTER >= 2) ? 2 : NT;
+    constexpr short RO_FM1 = (NT == 1 && R_OUTER >= 2) ? (R_OUTER / 2) : R_OUTER;
+    if (FM_MAX == 1) {
+        iq_grp_run<IQ_KIND, NT, R_OUTER, FUSED, H4_LUT, 1>(args, g_mat, u_mat, src1, ids_i32, dst, shmem, idb, nr1, r0_base, fm, fn);
+    } else if (FM_MAX == 2) {
+        if (nr1 <= 8) {
+            iq_grp_run<IQ_KIND, NT_FM1, RO_FM1, FUSED, H4_LUT, 1>(args, g_mat, u_mat, src1, ids_i32, dst, shmem, idb, nr1, r0_base, fm, fn);
+        } else {
+            iq_grp_run<IQ_KIND, NT, R_OUTER, FUSED, H4_LUT, 2>(args, g_mat, u_mat, src1, ids_i32, dst, shmem, idb, nr1, r0_base, fm, fn);
         }
-    }
-
-    const int   nblk      = args.ne00 >> 8;
-    const short fn_half   = fn >> 1;
-    constexpr uint BLK_B  = iq_grp_blk_bytes<IQ_KIND>();
-
-    for (int iblk = 0; iblk < nblk; ++iblk) {
-        for (short pass = 0; pass < (FUSED ? 2 : 1); ++pass) {
-            device const char * mat = (pass == 0) ? g_mat : u_mat;
-
-            simdgroup_float8x8 mp[NT];
-            FOR_UNROLL (short t = 0; t < NT; ++t) {
-                mp[t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
-            }
-
-            for (short gs = 0; gs < 4; ++gs) {
-                const int   g  = (iblk << 2) + gs;
-                const short il = (gs << 2) + fn_half;
-
-                iq_grp_meta meta[NT];
-                FOR_UNROLL (short t = 0; t < NT; ++t) {
-                    const int r = min(r0_sg + 8*t + fm, args.ne0 - 1);
-                    meta[t] = iq_grp_load_meta<IQ_KIND>(mat + (uint64_t) r * args.nb01 + (uint64_t) iblk * BLK_B, il);
-                }
-
-                FOR_UNROLL (short part = 0; part < 2; ++part) {
-                    const float4 a = y0[16*g + part];
-                    const float4 b = y1[16*g + part];
-                    simdgroup_float8x8 mb[4];
-                    FOR_UNROLL (short s = 0; s < 4; ++s) {
-                        mb[s].thread_elements()[0] = a[s];
-                        mb[s].thread_elements()[1] = b[s];
-                    }
-
-                    half4 w0[NT], w1[NT];
-                    FOR_UNROLL (short t = 0; t < NT; ++t) {
-                        iq_grp_deq_part<IQ_KIND, H4_LUT>(meta[t], part, shmem, w0[t], w1[t]);
-                    }
-
-                    FOR_UNROLL (short s = 0; s < 4; ++s) {
-                        FOR_UNROLL (short t = 0; t < NT; ++t) {
-                            simdgroup_half8x8 ma;
-                            ma.thread_elements()[0] = w0[t][s];
-                            ma.thread_elements()[1] = w1[t][s];
-                            simdgroup_multiply_accumulate(mp[t], ma, mb[s], mp[t]);
-                        }
-                    }
-                }
-            }
-
-            FOR_UNROLL (short t = 0; t < NT; ++t) {
-                const int r = min(r0_sg + 8*t + fm, args.ne0 - 1);
-                const float df = (float)(*(device const half *)(mat + (uint64_t) r * args.nb01 + (uint64_t) iblk * BLK_B));
-                if (!FUSED || pass == 0) {
-                    acc_g[t][0] = fma(df, mp[t].thread_elements()[0], acc_g[t][0]);
-                    acc_g[t][1] = fma(df, mp[t].thread_elements()[1], acc_g[t][1]);
-                } else {
-                    acc_u[t][0] = fma(df, mp[t].thread_elements()[0], acc_u[t][0]);
-                    acc_u[t][1] = fma(df, mp[t].thread_elements()[1], acc_u[t][1]);
-                }
-            }
-        }
-    }
-
-    constexpr float post = (IQ_KIND == 1) ? 0.25f : 0.125f;
-    if (fn < nr1) {
-        device float * d0 = (device float *) dst + (uint64_t) ide0 * args.ne0 + (uint64_t) idt0 * args.ne1 * args.ne0;
-        FOR_UNROLL (short t = 0; t < NT; ++t) {
-            const int r = r0_sg + 8*t + fm;
-            if (r < args.ne0) {
-                const float g = acc_g[t][0] * post;
-                d0[r] = FUSED ? ((g / (1.0f + exp(-g))) * (acc_u[t][0] * post)) : g;
-            }
-        }
-    }
-    if (fn + 1 < nr1) {
-        device float * d1 = (device float *) dst + (uint64_t) ide1 * args.ne0 + (uint64_t) idt1 * args.ne1 * args.ne0;
-        FOR_UNROLL (short t = 0; t < NT; ++t) {
-            const int r = r0_sg + 8*t + fm;
-            if (r < args.ne0) {
-                const float g = acc_g[t][1] * post;
-                d1[r] = FUSED ? ((g / (1.0f + exp(-g))) * (acc_u[t][1] * post)) : g;
-            }
+    } else {
+        if (nr1 <= 8) {
+            iq_grp_run<IQ_KIND, NT_FM1, RO_FM1, FUSED, H4_LUT, 1>(args, g_mat, u_mat, src1, ids_i32, dst, shmem, idb, nr1, r0_base, fm, fn);
+        } else if (nr1 <= 16) {
+            iq_grp_run<IQ_KIND, NT, R_OUTER, FUSED, H4_LUT, 2>(args, g_mat, u_mat, src1, ids_i32, dst, shmem, idb, nr1, r0_base, fm, fn);
+        } else if (nr1 <= 24) {
+            iq_grp_run<IQ_KIND, NT, R_OUTER, FUSED, H4_LUT, 3>(args, g_mat, u_mat, src1, ids_i32, dst, shmem, idb, nr1, r0_base, fm, fn);
+        } else {
+            iq_grp_run<IQ_KIND, NT, R_OUTER, FUSED, H4_LUT, 4>(args, g_mat, u_mat, src1, ids_i32, dst, shmem, idb, nr1, r0_base, fm, fn);
         }
     }
 }
 
-typedef decltype(kernel_mul_mm_id_iq_grp<0, 2, 4, false, true>) mul_mm_id_iq_grp_t;
+typedef decltype(kernel_mul_mm_id_iq_grp<0, 2, 4, 1, false, true, 1>) mul_mm_id_iq_grp_t;
 
-template [[host_name("kernel_mul_mm_id_iq_grp_iq2_xs_f32_nt2_s4")]]        kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<0, 2, 4, false, true >;
-template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_xs_f32_nt2_s4")]] kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<0, 2, 4, true,  true >;
-template [[host_name("kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt2_s4")]]       kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 2, 4, false, true >;
-template [[host_name("kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt4_s4")]]       kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 4, 4, false, true >;
-template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq3_xxs_f32_nt2_s4")]]kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 2, 4, true,  true >;
-template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s4_u64")]]     kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 4, false, false>;
-template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s8_h4")]]        kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 8, false, true >;
-template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_s_f32_nt2_s4_u64")]] kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 4, true,  false>;
-template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_s_f32_nt2_s8_h4")]]  kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 8, true,  true >;
+// IQ2_XS (8 KB half4 shmem: FM1=NT2,RO1; FM2=NT1,RO2 [th_max=576]; FM4=NT2,RO1 for large M>36)
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_xs_f32_nt2_s4_fm1")]]        kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<0, 2, 4, 1, false, true, 1>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_xs_f32_nt1_s4_ro2_fm2")]]    kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<0, 1, 4, 2, false, true, 2>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_xs_f32_nt2_s4_fm4")]]        kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<0, 2, 4, 1, false, true, 4>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_xs_f32_nt2_s4_fm1")]] kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<0, 2, 4, 1, true,  true, 1>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_xs_f32_nt1_s4_ro2_fm2")]] kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<0, 1, 4, 2, true,  true, 2>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_xs_f32_nt2_s4_fm4")]] kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<0, 2, 4, 1, true,  true, 4>;
+
+// IQ3_XXS (2 KB half4 shmem)
+template [[host_name("kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt2_s4_fm1")]]       kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 2, 4, 1, false, true, 1>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt1_s4_ro2_fm2")]]   kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 1, 4, 2, false, true, 2>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt2_s4_fm4")]]       kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 2, 4, 1, false, true, 4>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt4_s4_fm1")]]       kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 4, 4, 1, false, true, 1>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt1_s4_ro4_fm2")]]   kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 1, 4, 4, false, true, 2>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq3_xxs_f32_nt2_s4_ro2_fm4")]]   kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 2, 4, 2, false, true, 4>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq3_xxs_f32_nt2_s4_fm1")]]kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 2, 4, 1, true,  true, 1>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq3_xxs_f32_nt1_s4_ro2_fm2")]] kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 1, 4, 2, true,  true, 2>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq3_xxs_f32_nt2_s4_fm4")]] kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<1, 2, 4, 1, true,  true, 4>;
+
+// IQ2_S (16 KB half4 shmem on Apple7+: FM2=NT1,RO2/4 [th_max=576 -> 2 TGs/core]; FM4=NT2,RO1/2 for M>36)
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s8_h4_fm1")]]             kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 8, 1, false, true,  1>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt1_s8_ro2_h4_fm2")]]         kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 1, 8, 2, false, true,  2>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s8_h4_fm4")]]             kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 8, 1, false, true,  4>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s8_ro2_h4_fm1")]]         kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 8, 2, false, true,  1>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt1_s8_ro4_h4_fm2")]]         kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 1, 8, 4, false, true,  2>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s8_ro2_h4_fm4")]]         kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 8, 2, false, true,  4>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_s_f32_nt2_s8_h4_fm1")]]      kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 8, 1, true,  true,  1>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_s_f32_nt1_s8_ro2_h4_fm2")]]  kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 1, 8, 2, true,  true,  2>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_s_f32_nt2_s8_h4_fm4")]]      kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 8, 1, true,  true,  4>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s4_u64_fm1")]]            kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 4, 1, false, false, 1>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt1_s4_ro2_u64_fm2")]]        kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 1, 4, 2, false, false, 2>;
+template [[host_name("kernel_mul_mm_id_iq_grp_iq2_s_f32_nt2_s4_u64_fm4")]]            kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 4, 1, false, false, 4>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_s_f32_nt2_s4_u64_fm1")]]     kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 4, 1, true,  false, 1>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_s_f32_nt1_s4_ro2_u64_fm2")]] kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 1, 4, 2, true,  false, 2>;
+template [[host_name("kernel_mul_mm_id_iq_grp_swiglu_iq2_s_f32_nt2_s4_u64_fm4")]]     kernel mul_mm_id_iq_grp_t kernel_mul_mm_id_iq_grp<2, 2, 4, 1, true,  false, 4>;
