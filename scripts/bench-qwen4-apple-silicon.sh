@@ -60,10 +60,10 @@ echo "=== 1. Plain llama-bench (tg32 + verify widths pp1..pp512) ==="
   -p 0 -n 32
 
 echo ""
-echo "=== 2. End-to-End Speculative Server (W1..W5 + 26.7K 3-Needle NIAH) ==="
+echo "=== 2. Single-Stream Server (-np 1): W1..W5, 8-Case Tool-Call Gate & 26.7K 3-Needle NIAH ==="
 LOG_FILE="/tmp/bench_qwen4_server_$$.log"
 "$BUILD_DIR/bin/llama-server" \
-  --host 127.0.0.1 --port "$PORT" --no-warmup \
+  --host 127.0.0.1 --port "$PORT" --cors-origins localhost --no-warmup \
   -m "$MODEL" --load-mode mmap --lazy-mode on \
   -ot per_layer_token_embd=CPU \
   --override-kv qwen4exp.attention.indexer.top_k=int:512 \
@@ -78,7 +78,14 @@ LOG_FILE="/tmp/bench_qwen4_server_$$.log"
   --jinja --reasoning-format deepseek --fit off \
   > "$LOG_FILE" 2>&1 &
 SRV_PID=$!
-trap 'kill -TERM "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true; rm -f "$LOG_FILE"' EXIT
+stop_srv() {
+  if [ -n "${SRV_PID:-}" ]; then
+    kill -TERM "$SRV_PID" 2>/dev/null || true
+    wait "$SRV_PID" 2>/dev/null || true
+    SRV_PID=""
+  fi
+}
+trap 'stop_srv; rm -f "$LOG_FILE" "/tmp/bench_qwen4_np8_$$.log"' EXIT
 
 for _ in $(seq 1 120); do
   if curl -sf --noproxy '*' "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
@@ -103,7 +110,7 @@ def report(label, r):
     t = r.get("timings", {})
     dn, da, pn = t.get("draft_n", 0) or 0, t.get("draft_n_accepted", 0) or 0, t.get("predicted_n", 0) or 0
     al = pn / max(pn - da, 1) if pn else 0.0
-    print(f"  {label:<16} pp={t.get('prompt_per_second',0):6.1f} t/s | tg={t.get('predicted_per_second',0):6.1f} t/s | AL={al:5.2f} ({da}/{dn})")
+    print(f"  {label:<18} pp={t.get('prompt_per_second',0):6.1f} t/s | tg={t.get('predicted_per_second',0):6.1f} t/s | AL={al:5.2f} ({da}/{dn})")
     return t.get("predicted_per_second", 0.0)
 
 long_sys = "You are a senior systems engineer helping optimize local LLM inference on Apple Silicon. " + " ".join(
@@ -122,7 +129,64 @@ t3 = report("W3 Thinking", r3)
 r4 = post({"model": "qwen4", "messages": [{"role": "user", "content": "请用清晰、自然且有洞察力的中文，对比 Apple Silicon 统一内存架构与传统独立显卡在运行稀疏 MoE 大模型时的核心瓶颈差异，并给出三条面向开发者的实操建议。"}], "max_tokens": 160, "temperature": 0.0, "chat_template_kwargs": {"enable_thinking": False}})
 t4 = report("W4 Prose", r4)
 
-print(f"  AVG4 (W1-W4)     = {(t1+t2+t3+t4)/4.0:.1f} tok/s")
+refactor_code = """import asyncio
+from dataclasses import dataclass, field
+from typing import Dict, List
+
+@dataclass
+class MetricBucket:
+    name: str
+    count: int = 0
+    total_ms: float = 0.0
+    max_ms: float = 0.0
+    samples: List[float] = field(default_factory=list)
+
+    def record(self, elapsed_ms: float) -> None:
+        self.count += 1
+        self.total_ms += elapsed_ms
+        if elapsed_ms > self.max_ms:
+            self.max_ms = elapsed_ms
+        self.samples.append(elapsed_ms)
+        if len(self.samples) > 1000:
+            self.samples.pop(0)
+
+    def summary(self) -> Dict[str, float]:
+        avg_ms = self.total_ms / self.count if self.count else 0.0
+        ordered = sorted(self.samples)
+        p95 = ordered[int(0.95 * (len(ordered) - 1))] if ordered else 0.0
+        return {"count": float(self.count), "avg_ms": round(avg_ms, 3), "p95_ms": round(p95, 3), "max_ms": round(self.max_ms, 3)}
+"""
+r5 = post({"model": "qwen4", "messages": [{"role": "user", "content": f"Refactor the following Python module to add a `p99_ms` metric alongside `p95_ms` and a `reset()` method on `MetricBucket`, keeping all existing methods and signatures intact. Output the complete updated module.\n\n```python\n{refactor_code}\n```"}], "max_tokens": 260, "temperature": 0.0, "chat_template_kwargs": {"enable_thinking": False}})
+t5 = report("W5 Refactor", r5)
+
+print(f"  AVG4 (W1-W4)       = {(t1+t2+t3+t4)/4.0:.1f} tok/s | AVG5 (W1-W5) = {(t1+t2+t3+t4+t5)/5.0:.1f} tok/s")
+
+# 8-case Tool-Call pass-rate gate
+tools = [
+    {"type": "function", "function": {"name": "get_weather", "description": "Get current weather for a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}}},
+    {"type": "function", "function": {"name": "search_files", "description": "Search files matching a glob pattern in a directory", "parameters": {"type": "object", "properties": {"directory": {"type": "string"}, "pattern": {"type": "string"}, "max_results": {"type": "integer"}}, "required": ["directory", "pattern"]}}},
+    {"type": "function", "function": {"name": "create_ticket", "description": "Create an issue ticket with labels and priority", "parameters": {"type": "object", "properties": {"title": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "critical"]}, "labels": {"type": "array", "items": {"type": "string"}}}, "required": ["title", "priority", "labels"]}}},
+]
+tc_cases = [
+    ("What is the weather in Tokyo in celsius?", "get_weather", lambda a: "tokyo" in str(a.get("city","")).lower()),
+    ("Find all *.metal files under ggml/src with at most 20 results.", "search_files", lambda a: "ggml/src" in str(a.get("directory",""))),
+    ("File a high-priority ticket titled 'Metal OOM guard' with labels 'bug' and 'metal'.", "create_ticket", lambda a: a.get("priority") == "high" and isinstance(a.get("labels"), list)),
+    ("Check the weather in Paris and Osaka (both in celsius).", "__PAR2__", lambda cs: len(cs) == 2),
+    ("What is 17 * 23? Answer directly without calling any tool.", "__NONE__", lambda m: not m.get("tool_calls") and "391" in (m.get("content") or "")),
+]
+tc_ok = 0
+for prompt, expect, fn in tc_cases:
+    rt = post({"model": "qwen4", "messages": [{"role": "user", "content": prompt}], "tools": tools, "max_tokens": 140, "temperature": 0.0, "chat_template_kwargs": {"enable_thinking": False}})
+    m = rt["choices"][0]["message"]
+    cs = m.get("tool_calls") or []
+    try:
+        if expect == "__NONE__": ok = bool(fn(m))
+        elif expect == "__PAR2__": ok = bool(fn(cs))
+        else: ok = len(cs) >= 1 and cs[0]["function"]["name"] == expect and bool(fn(json.loads(cs[0]["function"]["arguments"])))
+    except Exception:
+        ok = False
+    tc_ok += int(ok)
+print(f"  Tool-Call Gate     = {tc_ok}/{len(tc_cases)} PASS")
 
 # 26.7K 3-Needle NIAH quality gate
 blocks = []
@@ -142,6 +206,54 @@ report(f"NIAH26K ({hits}/3)", rn)
 if hits != 3:
     sys.exit("ERROR: 26.7K 3-Needle NIAH failed!")
 PY
+stop_srv
+
+echo ""
+echo "=== 3. Multi-Stream Concurrent Server (-np 8, 8 simultaneous streams) ==="
+LOG_NP8="/tmp/bench_qwen4_np8_$$.log"
+"$BUILD_DIR/bin/llama-server" \
+  --host 127.0.0.1 --port "$PORT" --cors-origins localhost --no-warmup \
+  -m "$MODEL" --load-mode mmap --lazy-mode on \
+  -ot per_layer_token_embd=CPU \
+  --override-kv qwen4exp.attention.indexer.top_k=int:512 \
+  -ngl 99 -fa on -ctk q4_0 -ctv q4_0 \
+  --spec-draft-model "$DRAFT" --spec-draft-ngl 99 \
+  --spec-type draft-dflash2 \
+  --spec-draft-n-max 3 --spec-draft-p-min 0.0 \
+  -c 32768 -np 8 --cache-ram 0 \
+  -b 2048 -ub 512 -t 6 -tb 6 \
+  --jinja --reasoning-format deepseek --fit off \
+  > "$LOG_NP8" 2>&1 &
+SRV_PID=$!
+
+for _ in $(seq 1 120); do
+  if curl -sf --noproxy '*' "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+python3 - "$PORT" <<'PY'
+import concurrent.futures, json, sys, time, urllib.request
+port = int(sys.argv[1])
+prompts = [f"Write a short, clean Python helper function #{i} that validates an IPv4 CIDR block and returns its network address and usable host count, with type annotations." for i in range(8)]
+def one(p):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+        data=json.dumps({"model": "qwen4", "messages": [{"role": "user", "content": p}], "max_tokens": 128, "temperature": 0.0, "chat_template_kwargs": {"enable_thinking": False}}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=240) as r:
+        return json.loads(r.read().decode())
+t0 = time.time()
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    resps = list(ex.map(one, prompts))
+wall = time.time() - t0
+tot = sum((r.get("timings", {}).get("predicted_n") or 0) for r in resps)
+per = [round(r.get("timings", {}).get("predicted_per_second", 0.0), 1) for r in resps]
+print(f"  -np 8 Aggregate    = {tot/wall:.1f} tok/s ({tot} tok in {wall:.2f}s | mean stream={sum(per)/len(per):.1f} t/s)")
+PY
+stop_srv
 
 S1="$(swap_mb)"
 echo "=== Complete | Swap delta: $(python3 -c "print(f'{${S1}-${S0}:+.1f}')") MB | Free RAM: $(free_pct)% ==="

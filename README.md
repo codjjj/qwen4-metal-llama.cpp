@@ -14,7 +14,8 @@ Stock public `Qwen4-35B-A3B-Uncensored-AD-IQ2_XS` (22.56 GiB GGUF) + `dflash2-Qw
 | `Splash-M1 1.8.0-m1` (Apache-2.0) | 15.78 GiB arena floor; `+1.4 GB` swap @ 17G cap | N/A (spec-only) | `6.9 t/s` (@ 17G cap) / `32–35 t/s` README (@ ~27 GB) | — | — | — | — | 1 stream |
 | **This fork (`qwen4-opt-p5`, default)** | **14.5 GiB / 0 MB** | **38.3 t/s** *(39.1 peak)* | **56.8 / 65.8 t/s** | **48.3 t/s** | **39.4 t/s** *(42.6 Dyn)* | **134.4 t/s** *(142.3 Dyn)* | **3/3 PASS** (`306.2 pp / 49.6 tg`) | **84.5 t/s** *(94.2 peak)* |
 
-- **Verification**: `4,623/4,623` `test-backend-ops -b MTL0` PASS · `156/156` + `253/253` FP64 Metal verifiers PASS · `llama-perplexity --kl-divergence` within unmodified `-ub 256` self-variance (PPL `4.536` vs `4.571`) · `6/6` bit-exact SHA parity across W1–W5 + 26.7K NIAH for the 10-slot graph cache.
+- **Verification**: `4,623/4,623` `test-backend-ops -b MTL0` PASS · `156/156` + `253/253` FP64 Metal verifiers PASS · `llama-perplexity --kl-divergence` within unmodified `-ub 256` self-variance (PPL `4.536` vs `4.571`) · `6/6` bit-exact SHA parity across W1–W5 + 26.7K NIAH for the 10-slot graph cache · `8/8` (100%) deployed tool-call suite PASS (`1,487 ms` steady median, `53.9 tok/s` mean).
+- **Serving profiles & security**: single-user desktop uses `-np 1 --cache-ram 1024 --spec-type ngram-simple,draft-dflash2 --spec-draft-n-max 7`; concurrent multi-agent uses `-np 8 -c 32768 --cache-ram 0 --spec-type draft-dflash2 --spec-draft-n-max 3`. Always bind `--host 127.0.0.1 --cors-origins localhost --api-key-file <key>` for local desktop daemons.
 - **Full technical writeup, negative results & env knobs**: [`docs/qwen4-apple-silicon-sota.md`](docs/qwen4-apple-silicon-sota.md)
 - **Quick build & 1-command reproduction (no Xcode needed)**:
   ```bash
