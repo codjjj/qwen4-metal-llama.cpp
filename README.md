@@ -1,3 +1,30 @@
+# qwen4-metal-llama.cpp
+
+> **100% lossless Qwen4-35B-A3B (`AD-IQ2_XS` stock GGUF) Metal & speculative serving fork of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) for Apple Silicon.**
+> **Zero Xcode required · Zero disk modification · `~14.5 GiB` RSS · `0 MB` swap on a 32 GB M1 Pro · Drop-in `llama-server` with 8 concurrent streams.**
+
+### Measured Results on Apple M1 Pro 32 GB (`Apple7`, 16 GPU cores, 200 GB/s)
+
+Stock public `Qwen4-35B-A3B-Uncensored-AD-IQ2_XS` (22.56 GiB GGUF) + `dflash2-Qwen4-35B-A3B-cf-Q4_K` (`-fa on -ctk q4_0 -ctv q4_0 -c 32768`, `0 MB` swap growth verified per run):
+
+| Engine / Build | Peak RAM / Swap | Plain `tg32` (no spec) | Code / Cached Code | Thinking | Prose | Agentic Refactor | 26.7K 3-Needle NIAH | `-np 8` Aggregate |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| Upstream `llama.cpp` (pre-opt) | ~14 GiB / 0 MB | ~21.6 t/s | ~21.6 / ~21.6 | ~21.6 | ~21.6 | ~21.6 | 3/3 | — |
+| `mometal` (MIT, MLX 4-bit) | ~18.2 GiB wired | **Crashes on M1 Pro** | — | — | — | — | — | 1 stream |
+| `Splash-M1 1.8.0-m1` (Apache-2.0) | 15.78 GiB arena floor; `+1.4 GB` swap @ 17G cap | N/A (spec-only) | `6.9 t/s` (@ 17G cap) / `32–35 t/s` README (@ ~27 GB) | — | — | — | — | 1 stream |
+| **This fork (`qwen4-opt-p5`, default)** | **14.5 GiB / 0 MB** | **38.3 t/s** *(39.1 peak)* | **56.8 / 65.8 t/s** | **48.3 t/s** | **39.4 t/s** *(42.6 Dyn)* | **134.4 t/s** *(142.3 Dyn)* | **3/3 PASS** (`306.2 pp / 49.6 tg`) | **84.5 t/s** *(94.2 peak)* |
+
+- **Verification**: `4,623/4,623` `test-backend-ops -b MTL0` PASS · `156/156` + `253/253` FP64 Metal verifiers PASS · `llama-perplexity --kl-divergence` within unmodified `-ub 256` self-variance (PPL `4.536` vs `4.571`) · `6/6` bit-exact SHA parity across W1–W5 + 26.7K NIAH for the 10-slot graph cache.
+- **Full technical writeup, negative results & env knobs**: [`docs/qwen4-apple-silicon-sota.md`](docs/qwen4-apple-silicon-sota.md)
+- **Quick build & 1-command reproduction (no Xcode needed)**:
+  ```bash
+  cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON
+  cmake --build build --target llama-server llama-bench llama-perplexity test-backend-ops -j4
+  ./scripts/bench-qwen4-apple-silicon.sh /path/to/Qwen4-35B-A3B-AD-IQ2_XS-00001-of-00002.gguf /path/to/dflash2-Qwen4-35B-A3B-cf-Q4_K.gguf
+  ```
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
